@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.tmp/
+*.log
+.local-check*
+.DS_Store
+# Capacitor 原生工程（按需本地生成）
+android/
+ios/

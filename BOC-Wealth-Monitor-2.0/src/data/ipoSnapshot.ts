@@ -1,0 +1,1088 @@
+import type {
+  IpoComparable,
+  IpoNewProduct,
+  IpoOpenType,
+  IpoSnapshot,
+  IpoStrategy,
+  RiskLevel,
+} from '../types';
+import { addDays } from '../lib/format';
+
+/**
+ * 打新数据来源（均为各机构官网/中国银行官网的公开披露信息，核对时间 2026-12-25 21:20 北京时间）：
+ *
+ * 1) 中银理财官网「产品展示 → 新品速递 / 在售产品」公开接口（中银理财自营新品）：
+ *    POST https://www.bocwm.cn/webApi/cms/product/queryStaticProducts
+ *    详情页：https://www.bocwm.cn/html/2/3/{id}.html（认购期、成立日、到期日、期限、起购、风险、登记编码）
+ *    过往业绩：GET https://www.bocwm.cn/webApi/cms/productPerformance/getProductPastAchievement?productCode=xxx
+ *
+ * 2) 中国银行官网「代销理财产品净值」列表（所有中国银行可买的代销新品，含光大/浦银/交银/广银/兴银/汇华/工银/华夏等）：
+ *    GET https://www.bankofchina.com/sourcedb/srfd6_2024/（index_N.html，共 200 页，每页 50 只）
+ *    新发产品首现时单位净值/累计净值 1.0000、万份收益 0.0000 且 7 日/日增长率列为空。
+ *
+ * 3) 交银理财官网公开接口（产品详情 / 过往业绩，供交银样本与明细核对）：
+ *    POST https://www.bocommwm.com/SITE/queryJylcProductDetail.do
+ *    POST https://www.bocommwm.com/SITE/queryAllHistoricalYieldByFundcode.do
+ *
+ * 4) 浦银理财官网公开接口（产品目录 / 过往业绩，供浦银可比样本）：
+ *    POST https://www.spdb-wm.com/api/search（chlid 1007 目录 / 1008 净值 / 1009 过往业绩）
+ *
+ * 5) 光大理财官网（www.cebwm.com）有访问验证（瑞数），本 App 不绕过；其新品通过中国银行代销净值列表发现，
+ *    募集期等明细以中国银行 App / 产品说明书为准。
+ *
+ * 说明：官网未提供面向个人开发者的开放 API，浏览器直接跨域请求会被拦截。
+ * 因此这里内置一份已核实的快照作为默认数据；在开发代理、同源反向代理或 Capacitor 原生壳中
+ * 可点「从官网刷新」实时拉取同一批公开页面，失败自动回退到本快照。
+ */
+
+const OFFICIAL = 'https://www.bocwm.cn';
+const BOC_NAV_URL = 'https://www.bankofchina.com/sourcedb/srfd6_2024/';
+const BOCOM_ORIGIN = 'https://www.bocommwm.com';
+const SPDB_ORIGIN = 'https://www.spdb-wm.com';
+const CHINAWEALTH_URL = 'https://xinxipilu.chinawealth.com.cn';
+
+const ZY_MGR = '中银理财';
+const PY_MGR = '浦银理财';
+const JY_MGR = '交银理财';
+
+const bocomUrl = (code: string) =>
+  `${BOCOM_ORIGIN}/BankCommSite/shtml/jylc/cn/2503328/2503403/list.shtml?channelId=2503328&c_fundcode=${code}`;
+const spdbUrl = (prodCode: string) =>
+  `${SPDB_ORIGIN}/financialProducts/cpxq.shtml?REAL_PRD_CODE=${prodCode}`;
+
+export const IPO_COMPARABLE_LIBRARY: Record<string, IpoComparable> = {
+  // ── 中银理财 · 打新策略 · 持有期系列 ─────────────────────
+  CYQWFZQDXCL30D1A: {
+    code: 'CYQWFZQDXCL30D1A',
+    name: '中银理财-稳富固收增强打新策略30天持有期',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '30天',
+    termDays: 30,
+    riskLevel: 'R2',
+    establishDate: '2026-06-23',
+    periodStart: '2026-06-23',
+    periodEnd: '2026-12-23',
+    annualized: 5.61,
+    periodChange: 2.83,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/4/9720.html`,
+  },
+  CYQWFZQDXCL90DA: {
+    code: 'CYQWFZQDXCL90DA',
+    name: '中银理财-稳富固收增强打新策略90天持有期',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '90天',
+    termDays: 90,
+    riskLevel: 'R2',
+    establishDate: '2025-12-12',
+    periodStart: '2025-12-12',
+    periodEnd: '2026-12-22',
+    annualized: 3.35,
+    periodChange: 3.45,
+    benchmarkLow: 1.5,
+    benchmarkHigh: 3.1,
+    sourceUrl: `${OFFICIAL}/html/2/4/9008.html`,
+  },
+  CYQWFZQDXCL90D2A: {
+    code: 'CYQWFZQDXCL90D2A',
+    name: '中银理财-稳富固收增强打新策略90天持有期2号',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '90天',
+    termDays: 90,
+    riskLevel: 'R2',
+    establishDate: '2026-07-03',
+    periodStart: '2026-07-03',
+    periodEnd: '2026-12-22',
+    annualized: 3.59,
+    periodChange: 1.7,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/4/9804.html`,
+  },
+  CYQWFZQDXCL365DA: {
+    code: 'CYQWFZQDXCL365DA',
+    name: '中银理财-稳富固收增强打新策略365天持有期',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '365天',
+    termDays: 365,
+    riskLevel: 'R2',
+    establishDate: '2026-02-13',
+    periodStart: '2026-02-13',
+    periodEnd: '2026-12-22',
+    annualized: 4.02,
+    periodChange: 3.44,
+    benchmarkLow: 1.65,
+    benchmarkHigh: 3.4,
+    sourceUrl: `${OFFICIAL}/html/2/4/9229.html`,
+  },
+  WFZQDXCLRKA: {
+    code: 'WFZQDXCLRKA',
+    name: '中银理财-稳富固收增强打新策略日开',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '日开',
+    termDays: 0,
+    riskLevel: 'R2',
+    establishDate: '2026-03-20',
+    periodStart: '2026-03-20',
+    periodEnd: '2026-12-23',
+    annualized: 2.95,
+    periodChange: 2.25,
+    benchmarkLow: 1.4,
+    benchmarkHigh: 2.4,
+    sourceUrl: `${OFFICIAL}/html/2/4/9342.html`,
+  },
+  // ── 中银理财 · 打新策略 · 封闭式系列 ─────────────────────
+  WFZQ2026122: {
+    code: 'WFZQ2026122',
+    name: '中银理财-稳富固收增强打新策略封闭式2026年122期',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '460天',
+    termDays: 460,
+    riskLevel: 'R2',
+    establishDate: '2026-11-12',
+    periodStart: '2026-11-12',
+    periodEnd: '2026-12-17',
+    annualized: 1.3,
+    periodChange: 0.13,
+    benchmarkLow: 2.45,
+    benchmarkHigh: 2.85,
+    sourceUrl: `${OFFICIAL}/html/2/5/10343.html`,
+  },
+  WFZQ2026129: {
+    code: 'WFZQ2026129',
+    name: '中银理财-稳富固收增强打新策略封闭式2026年129期',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '453天',
+    termDays: 453,
+    riskLevel: 'R2',
+    establishDate: '2026-11-19',
+    periodStart: '2026-11-19',
+    periodEnd: '2026-12-17',
+    annualized: 1.16,
+    periodChange: 0.09,
+    benchmarkLow: 2.4,
+    benchmarkHigh: 2.8,
+    sourceUrl: `${OFFICIAL}/html/2/5/10377.html`,
+  },
+  WFZQ2026087: {
+    code: 'WFZQ2026087',
+    name: '中银理财-稳富固收增强打新策略封闭式2026年087期',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '435天',
+    termDays: 435,
+    riskLevel: 'R2',
+    establishDate: '2026-07-02',
+    periodStart: '2026-07-02',
+    periodEnd: '2026-12-17',
+    annualized: 2.15,
+    periodChange: 0.99,
+    benchmarkLow: 2.3,
+    benchmarkHigh: 2.7,
+    sourceUrl: `${OFFICIAL}/html/2/5/9752.html`,
+  },
+  WFZQ2026130: {
+    code: 'WFZQ2026130',
+    name: '中银理财-稳富固收增强打新策略封闭式2026年130期',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '420天',
+    termDays: 420,
+    riskLevel: 'R2',
+    establishDate: '2026-11-19',
+    periodStart: '2026-11-19',
+    periodEnd: '2026-12-17',
+    annualized: 1.84,
+    periodChange: 0.15,
+    benchmarkLow: 2.3,
+    benchmarkHigh: 2.75,
+    sourceUrl: `${OFFICIAL}/html/2/5/10378.html`,
+  },
+  WFZQ2026090: {
+    code: 'WFZQ2026090',
+    name: '中银理财-稳富固收增强打新策略封闭式2026年090期',
+    manager: ZY_MGR,
+    strategy: '打新策略',
+    termText: '368天',
+    termDays: 368,
+    riskLevel: 'R2',
+    establishDate: '2026-07-27',
+    periodStart: '2026-07-27',
+    periodEnd: '2026-12-17',
+    annualized: 1.4,
+    periodChange: 0.55,
+    benchmarkLow: 2.2,
+    benchmarkHigh: 2.5,
+    sourceUrl: `${OFFICIAL}/html/2/5/9865.html`,
+  },
+  // ── 中银理财 · 红利策略系列 ─────────────────────────────
+  CYQWFZQHLCL30DA: {
+    code: 'CYQWFZQHLCL30DA',
+    name: '中银理财-稳富固收增强红利策略30天持有期',
+    manager: ZY_MGR,
+    strategy: '红利策略',
+    termText: '30天',
+    termDays: 30,
+    riskLevel: 'R2',
+    establishDate: '2025-02-19',
+    periodStart: '2025-02-19',
+    periodEnd: '2026-12-23',
+    annualized: 1.58,
+    periodChange: 2.92,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/4/7758.html`,
+  },
+  CYQWFZQHLCL21DA: {
+    code: 'CYQWFZQHLCL21DA',
+    name: '中银理财-稳富固收增强红利策略21天持有期',
+    manager: ZY_MGR,
+    strategy: '红利策略',
+    termText: '21天',
+    termDays: 21,
+    riskLevel: 'R2',
+    establishDate: '2025-02-26',
+    periodStart: '2025-02-26',
+    periodEnd: '2026-12-23',
+    annualized: 1.94,
+    periodChange: 3.54,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/4/7814.html`,
+  },
+  WFZQHLCLRKA: {
+    code: 'WFZQHLCLRKA',
+    name: '中银理财-稳富固收增强红利策略日开',
+    manager: ZY_MGR,
+    strategy: '红利策略',
+    termText: '日开',
+    termDays: 0,
+    riskLevel: 'R2',
+    establishDate: '2025-03-06',
+    periodStart: '2025-03-06',
+    periodEnd: '2026-12-23',
+    annualized: 2.0,
+    periodChange: 3.6,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/4/7854.html`,
+  },
+  // ── 中银理财 · 优嘉系列 ────────────────────────────────
+  WFZQ2026058: {
+    code: 'WFZQ2026058',
+    name: '中银理财-稳富固收增强优嘉封闭式2026年058期',
+    manager: ZY_MGR,
+    strategy: '优嘉封闭',
+    termText: '344天',
+    termDays: 344,
+    riskLevel: 'R2',
+    establishDate: '2026-07-02',
+    periodStart: '2026-07-02',
+    periodEnd: '2026-12-17',
+    annualized: 1.51,
+    periodChange: 0.7,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/5/9734.html`,
+  },
+  WFZQ2026059: {
+    code: 'WFZQ2026059',
+    name: '中银理财-稳富固收增强优嘉封闭式2026年059期',
+    manager: ZY_MGR,
+    strategy: '优嘉封闭',
+    termText: '281天',
+    termDays: 281,
+    riskLevel: 'R2',
+    establishDate: '2026-07-02',
+    periodStart: '2026-07-02',
+    periodEnd: '2026-12-17',
+    annualized: 2.35,
+    periodChange: 1.09,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/5/9749.html`,
+  },
+  WFZQ2026060: {
+    code: 'WFZQ2026060',
+    name: '中银理财-稳富固收增强优嘉封闭式2026年060期',
+    manager: ZY_MGR,
+    strategy: '优嘉封闭',
+    termText: '351天',
+    termDays: 351,
+    riskLevel: 'R2',
+    establishDate: '2026-07-02',
+    periodStart: '2026-07-02',
+    periodEnd: '2026-12-17',
+    annualized: 1.94,
+    periodChange: 0.9,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/5/9750.html`,
+  },
+  WFZQ2026061: {
+    code: 'WFZQ2026061',
+    name: '中银理财-稳富固收增强优嘉封闭式2026年061期',
+    manager: ZY_MGR,
+    strategy: '优嘉封闭',
+    termText: '193天',
+    termDays: 193,
+    riskLevel: 'R2',
+    establishDate: '2026-07-02',
+    periodStart: '2026-07-02',
+    periodEnd: '2026-12-17',
+    annualized: 2.16,
+    periodChange: 1.0,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/5/9751.html`,
+  },
+  // ── 中银理财 · 高评级安盈系列 ──────────────────────────
+  WFGPJAYRKA: {
+    code: 'WFGPJAYRKA',
+    name: '中银理财-稳富高评级安盈日开',
+    manager: ZY_MGR,
+    strategy: '高评级安盈',
+    termText: '日开',
+    termDays: 0,
+    riskLevel: 'R1',
+    establishDate: '2025-12-12',
+    periodStart: '2025-12-12',
+    periodEnd: '2026-12-23',
+    annualized: 1.43,
+    periodChange: 1.47,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/4/9018.html`,
+  },
+  XCZWFGPJAYRKA: {
+    code: 'XCZWFGPJAYRKA',
+    name: '（新城镇惠盈）中银理财-稳富高评级安盈日开',
+    manager: ZY_MGR,
+    strategy: '高评级安盈',
+    termText: '日开',
+    termDays: 0,
+    riskLevel: 'R1',
+    establishDate: '2026-01-30',
+    periodStart: '2026-01-30',
+    periodEnd: '2026-12-23',
+    annualized: 1.44,
+    periodChange: 1.29,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/4/9182.html`,
+  },
+  DGZSWFGPJAYRK1A: {
+    code: 'DGZSWFGPJAYRK1A',
+    name: '（对公专属）中银理财-稳富高评级安盈日开1号',
+    manager: ZY_MGR,
+    strategy: '高评级安盈',
+    termText: '日开',
+    termDays: 0,
+    riskLevel: 'R1',
+    establishDate: '2026-03-18',
+    periodStart: '2026-03-18',
+    periodEnd: '2026-12-23',
+    annualized: 1.13,
+    periodChange: 0.87,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: `${OFFICIAL}/html/2/4/9321.html`,
+  },
+  // ── 浦银理财 · 固收稳健（中国银行代销，官网披露 2026-12-23） ──
+  '2501250677': {
+    code: '2501250677',
+    name: '浦银理财-半年鑫最短持有期33号C',
+    manager: PY_MGR,
+    strategy: '固收稳健',
+    termText: '180天',
+    termDays: 180,
+    riskLevel: 'R2',
+    establishDate: '2025-04-25',
+    periodStart: '2025-04-25',
+    periodEnd: '2026-12-23',
+    annualized: 3.56,
+    periodChange: 5.93,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: spdbUrl('2301250433'),
+  },
+  '2501260058': {
+    code: '2501260058',
+    name: '浦银理财-半年鑫最短持有期85号A',
+    manager: PY_MGR,
+    strategy: '固收稳健',
+    termText: '180天',
+    termDays: 180,
+    riskLevel: 'R2',
+    establishDate: '2026-04-23',
+    periodStart: '2026-04-23',
+    periodEnd: '2026-12-23',
+    annualized: 2.01,
+    periodChange: 1.35,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: spdbUrl('2301981662'),
+  },
+  '2501260182': {
+    code: '2501260182',
+    name: '浦银理财-季季鑫最短持有90天111号A',
+    manager: PY_MGR,
+    strategy: '固收稳健',
+    termText: '90天',
+    termDays: 90,
+    riskLevel: 'R2',
+    establishDate: '2026-09-15',
+    periodStart: '2026-09-15',
+    periodEnd: '2026-12-23',
+    annualized: 0.99,
+    periodChange: 0.27,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: spdbUrl('2301982409'),
+  },
+  '2501260797': {
+    code: '2501260797',
+    name: '浦银理财-浦享增益之三个月最短持有期35号A',
+    manager: PY_MGR,
+    strategy: '固收稳健',
+    termText: '90天',
+    termDays: 90,
+    riskLevel: 'R2',
+    establishDate: '2026-08-04',
+    periodStart: '2026-08-04',
+    periodEnd: '2026-12-23',
+    annualized: 1.77,
+    periodChange: 0.69,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: spdbUrl('2301264676'),
+  },
+  // ── 交银理财 · 固收稳健（官网披露 2026-12-24） ────────────
+  '5811221014': {
+    code: '5811221014',
+    name: '交银理财-稳享固收精选日开1号（7天持有期）',
+    manager: JY_MGR,
+    strategy: '固收稳健',
+    termText: '7天',
+    termDays: 7,
+    riskLevel: 'R2',
+    establishDate: '2021-02-08',
+    periodStart: '2021-02-08',
+    periodEnd: '2026-12-24',
+    annualized: 2.05,
+    periodChange: null,
+    benchmarkLow: 0.6,
+    benchmarkHigh: 1.6,
+    sourceUrl: bocomUrl('5811221014'),
+  },
+  '5811225217': {
+    code: '5811225217',
+    name: '交银理财-稳享灵动慧利日开29号（7天持有期）',
+    manager: JY_MGR,
+    strategy: '固收稳健',
+    termText: '7天',
+    termDays: 7,
+    riskLevel: 'R2',
+    establishDate: '2025-05-16',
+    periodStart: '2025-05-16',
+    periodEnd: '2026-12-24',
+    annualized: 2.37,
+    periodChange: 3.82,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: bocomUrl('5811225217'),
+  },
+  '5811221036': {
+    code: '5811221036',
+    name: '交银理财-稳享中短债（30天持有期）',
+    manager: JY_MGR,
+    strategy: '固收稳健',
+    termText: '30天',
+    termDays: 30,
+    riskLevel: 'R2',
+    establishDate: '2021-04-01',
+    periodStart: '2021-04-01',
+    periodEnd: '2026-12-24',
+    annualized: 2.1,
+    periodChange: null,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: bocomUrl('5811221036'),
+  },
+  '5811221121': {
+    code: '5811221121',
+    name: '交银理财-稳享灵动慧利日开1号（180天持有期）',
+    manager: JY_MGR,
+    strategy: '固收稳健',
+    termText: '180天',
+    termDays: 180,
+    riskLevel: 'R2',
+    establishDate: '2021-12-14',
+    periodStart: '2021-12-14',
+    periodEnd: '2026-12-24',
+    annualized: 2.41,
+    periodChange: null,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: bocomUrl('5811221121'),
+  },
+  '5813221001': {
+    code: '5813221001',
+    name: '交银理财-博享鑫荣日开1号（365天持有期）',
+    manager: JY_MGR,
+    strategy: '固收稳健',
+    termText: '365天',
+    termDays: 365,
+    riskLevel: 'R3',
+    establishDate: '2021-01-20',
+    periodStart: '2021-01-20',
+    periodEnd: '2026-12-24',
+    annualized: 2.66,
+    periodChange: null,
+    benchmarkLow: null,
+    benchmarkHigh: null,
+    sourceUrl: bocomUrl('5813221001'),
+  },
+};
+
+export function openTypeFromName(name: string): IpoOpenType {
+  if (name.includes('封闭式')) return '封闭式';
+  if (name.includes('日开')) return '日开';
+  if (name.includes('持有')) return '最短持有期';
+  return '其他';
+}
+
+interface SelfRaw {
+  name: string;
+  code: string;
+  regCode: string | null;
+  strategy: IpoStrategy;
+  riskLevel: RiskLevel | null;
+  minBuy: string;
+  subscribeStart: string;
+  subscribeEnd: string;
+  establishDate: string;
+  maturityDate: string | null;
+  termText: string;
+  termDays: number | null;
+  sourceUrl: string;
+  comparableCodes?: string[];
+}
+
+/** 中银理财自营新品（官网详情页逐只核对） */
+function selfNew(raw: SelfRaw): IpoNewProduct {
+  const openType = openTypeFromName(raw.name);
+  const earliest =
+    openType === '最短持有期' && raw.termDays && raw.termDays > 0 && raw.establishDate
+      ? addDays(raw.establishDate, raw.termDays)
+      : null;
+  return {
+    id: raw.code,
+    name: raw.name,
+    code: raw.code,
+    regCode: raw.regCode,
+    manager: ZY_MGR,
+    channel: '中国银行（中银理财自营）',
+    saleType: '自营',
+    strategy: raw.strategy,
+    openType,
+    riskLevel: raw.riskLevel,
+    minBuy: raw.minBuy,
+    subscribeStart: raw.subscribeStart,
+    subscribeEnd: raw.subscribeEnd,
+    establishDate: raw.establishDate,
+    maturityDate: raw.maturityDate,
+    termText: raw.termText,
+    termDays: raw.termDays,
+    benchmarkText: null,
+    sourceUrl: raw.sourceUrl,
+    comparableCodes: raw.comparableCodes ?? [],
+    listingDate: raw.subscribeStart,
+    earliestRedeemDate: earliest,
+    datesConfirmed: true,
+  };
+}
+
+const ZIYING: SelfRaw[] = [
+  {
+    name: '中银理财-稳富固收增强打新策略60天持有期5号',
+    code: 'CYQWFZQDXCL60D05A',
+    regCode: 'Z7001026001802',
+    strategy: '打新策略',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-24',
+    subscribeEnd: '2026-12-24',
+    establishDate: '2026-12-25',
+    maturityDate: null,
+    termText: '60天',
+    termDays: 60,
+    sourceUrl: `${OFFICIAL}/html/2/3/10572.html`,
+    comparableCodes: ['CYQWFZQDXCL90DA', 'CYQWFZQDXCL30D1A', 'CYQWFZQDXCL90D2A', 'CYQWFZQDXCL365DA', 'WFZQDXCLRKA'],
+  },
+  {
+    name: '中银理财-稳富固收增强打新策略270天持有期12号',
+    code: 'CYQWFZQDXCL270D12A',
+    regCode: 'Z7001026001835',
+    strategy: '打新策略',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-23',
+    subscribeEnd: '2026-12-24',
+    establishDate: '2026-12-25',
+    maturityDate: null,
+    termText: '270天',
+    termDays: 270,
+    sourceUrl: `${OFFICIAL}/html/2/3/10553.html`,
+  },
+  {
+    name: '中银理财-稳富固收增强打新策略368天持有期3号',
+    code: 'CYQWFZQDXCL368D3A',
+    regCode: 'Z7001026001357',
+    strategy: '打新策略',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-23',
+    subscribeEnd: '2026-12-24',
+    establishDate: '2026-12-25',
+    maturityDate: null,
+    termText: '368天',
+    termDays: 368,
+    sourceUrl: `${OFFICIAL}/html/2/3/10554.html`,
+  },
+  {
+    name: '中银理财-稳富固收增强打新策略封闭式2026年220期',
+    code: 'WFZQ2026220',
+    regCode: 'Z7001026002165',
+    strategy: '打新策略',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-23',
+    subscribeEnd: '2027-01-05',
+    establishDate: '2027-01-06',
+    maturityDate: '2028-04-14',
+    termText: '464天',
+    termDays: 464,
+    sourceUrl: `${OFFICIAL}/html/2/3/10569.html`,
+    comparableCodes: ['WFZQ2026122', 'WFZQ2026129', 'WFZQ2026087', 'WFZQ2026130', 'WFZQ2026090'],
+  },
+  {
+    name: '中银理财-稳富固收增强红利策略30天持有期2号',
+    code: 'CYQWFZQHLCL30D02A',
+    regCode: 'Z7001026002223',
+    strategy: '红利策略',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-24',
+    subscribeEnd: '2026-12-24',
+    establishDate: '2026-12-25',
+    maturityDate: null,
+    termText: '30天',
+    termDays: 30,
+    sourceUrl: `${OFFICIAL}/html/2/3/10573.html`,
+    comparableCodes: ['CYQWFZQHLCL30DA', 'CYQWFZQHLCL21DA', 'WFZQHLCLRKA'],
+  },
+  {
+    name: '中银理财-稳富高评级安盈日开4号',
+    code: 'WFGPJAYRK04A',
+    regCode: 'Z7001026002347',
+    strategy: '高评级安盈',
+    riskLevel: 'R1',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-23',
+    subscribeEnd: '2026-12-24',
+    establishDate: '2026-12-25',
+    maturityDate: null,
+    termText: '无固定期限',
+    termDays: 0,
+    sourceUrl: `${OFFICIAL}/html/2/3/10577.html`,
+    comparableCodes: ['WFGPJAYRKA', 'XCZWFGPJAYRKA', 'DGZSWFGPJAYRK1A'],
+  },
+  {
+    name: '中银理财-稳富优嘉90天持有期36号',
+    code: 'WFCYQ90D36A',
+    regCode: 'Z7001026002291',
+    strategy: '优嘉封闭',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-24',
+    subscribeEnd: '2026-12-30',
+    establishDate: '2026-12-31',
+    maturityDate: null,
+    termText: '90天',
+    termDays: 90,
+    sourceUrl: `${OFFICIAL}/html/2/3/10591.html`,
+  },
+  {
+    name: '中银理财-稳富优嘉30天持有期47号',
+    code: 'WFCYQ30D47A',
+    regCode: 'Z7001026002290',
+    strategy: '优嘉封闭',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-24',
+    subscribeEnd: '2026-12-30',
+    establishDate: '2026-12-31',
+    maturityDate: null,
+    termText: '30天',
+    termDays: 30,
+    sourceUrl: `${OFFICIAL}/html/2/3/10590.html`,
+  },
+  {
+    name: '中银理财-稳富固收增强优嘉封闭式2026年250期',
+    code: 'WFZQ2026250',
+    regCode: 'Z7001026002265',
+    strategy: '优嘉封闭',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-24',
+    subscribeEnd: '2026-12-29',
+    establishDate: '2026-12-30',
+    maturityDate: '2027-11-19',
+    termText: '324天',
+    termDays: 324,
+    sourceUrl: `${OFFICIAL}/html/2/3/10581.html`,
+    comparableCodes: ['WFZQ2026058', 'WFZQ2026060', 'WFZQ2026059', 'WFZQ2026061'],
+  },
+  {
+    name: '中银理财-稳富固收增强优嘉封闭式2026年206期',
+    code: 'WFZQ2026206',
+    regCode: 'Z7001026002103',
+    strategy: '优嘉封闭',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-24',
+    subscribeEnd: '2026-12-29',
+    establishDate: '2026-12-30',
+    maturityDate: '2027-04-16',
+    termText: '107天',
+    termDays: 107,
+    sourceUrl: `${OFFICIAL}/html/2/3/10578.html`,
+    comparableCodes: ['WFZQ2026058', 'WFZQ2026060', 'WFZQ2026059', 'WFZQ2026061'],
+  },
+  {
+    name: '中银理财-稳富固收增强优嘉封闭式2026年216期',
+    code: 'WFZQ2026216',
+    regCode: 'Z7001026002122',
+    strategy: '优嘉封闭',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-24',
+    subscribeEnd: '2026-12-29',
+    establishDate: '2026-12-30',
+    maturityDate: '2027-07-16',
+    termText: '198天',
+    termDays: 198,
+    sourceUrl: `${OFFICIAL}/html/2/3/10579.html`,
+    comparableCodes: ['WFZQ2026058', 'WFZQ2026060', 'WFZQ2026059', 'WFZQ2026061'],
+  },
+  {
+    name: '中银理财-稳富固收增强优嘉封闭式2026年217期',
+    code: 'WFZQ2026217',
+    regCode: 'Z7001026002102',
+    strategy: '优嘉封闭',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-24',
+    subscribeEnd: '2026-12-29',
+    establishDate: '2026-12-30',
+    maturityDate: '2027-09-10',
+    termText: '254天',
+    termDays: 254,
+    sourceUrl: `${OFFICIAL}/html/2/3/10580.html`,
+    comparableCodes: ['WFZQ2026058', 'WFZQ2026060', 'WFZQ2026059', 'WFZQ2026061'],
+  },
+  {
+    name: '中银理财-稳富固收增强磐石封闭式2026年259期',
+    code: 'WFZQ2026259',
+    regCode: 'Z7001026002263',
+    strategy: '其他',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-23',
+    subscribeEnd: '2027-01-05',
+    establishDate: '2027-01-06',
+    maturityDate: '2029-12-14',
+    termText: '1073天',
+    termDays: 1073,
+    sourceUrl: `${OFFICIAL}/html/2/3/10570.html`,
+  },
+  {
+    name: '中银理财-稳富博弈固收增强二元策略封闭式2026年第91期',
+    code: 'WFBYZQBO2691',
+    regCode: 'Z7001026001736',
+    strategy: '其他',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-22',
+    subscribeEnd: '2026-12-28',
+    establishDate: '2026-12-29',
+    maturityDate: '2027-04-02',
+    termText: '94天',
+    termDays: 94,
+    sourceUrl: `${OFFICIAL}/html/2/3/10549.html`,
+  },
+  {
+    name: '中银理财-稳富博弈固收增强二元策略封闭式2026年第92期',
+    code: 'WFBYZQBO2692A',
+    regCode: 'Z7001026001714',
+    strategy: '其他',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-22',
+    subscribeEnd: '2026-12-28',
+    establishDate: '2026-12-29',
+    maturityDate: '2027-06-18',
+    termText: '171天',
+    termDays: 171,
+    sourceUrl: `${OFFICIAL}/html/2/3/10550.html`,
+  },
+  {
+    name: '中银理财-稳富博弈固收增强二元策略封闭式2026年第93期',
+    code: 'WFBYZQBO2693',
+    regCode: 'Z7001026001699',
+    strategy: '其他',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-22',
+    subscribeEnd: '2026-12-28',
+    establishDate: '2026-12-29',
+    maturityDate: '2027-06-18',
+    termText: '171天',
+    termDays: 171,
+    sourceUrl: `${OFFICIAL}/html/2/3/10552.html`,
+  },
+];
+
+/** 中国银行代销 · 已核实完整募集要素（来源：中行 App 理财详情截图 + 中行官网代销净值列表） */
+interface AgencyFullRaw {
+  name: string;
+  code: string;
+  manager: string;
+  riskLevel: RiskLevel;
+  minBuy: string;
+  subscribeStart: string;
+  subscribeEnd: string;
+  establishDate: string;
+  termText: string;
+  termDays: number;
+  earliestRedeemDate: string;
+  listingDate: string;
+  benchmarkText: string | null;
+  comparableCodes: string[];
+}
+
+function agencyFullNew(raw: AgencyFullRaw): IpoNewProduct {
+  return {
+    id: raw.code,
+    name: raw.name,
+    code: raw.code,
+    regCode: null,
+    manager: raw.manager,
+    channel: '中国银行代销',
+    saleType: '代销',
+    strategy: '固收稳健',
+    openType: '最短持有期',
+    riskLevel: raw.riskLevel,
+    minBuy: raw.minBuy,
+    subscribeStart: raw.subscribeStart,
+    subscribeEnd: raw.subscribeEnd,
+    establishDate: raw.establishDate,
+    maturityDate: null,
+    termText: raw.termText,
+    termDays: raw.termDays,
+    benchmarkText: raw.benchmarkText,
+    sourceUrl: BOC_NAV_URL,
+    comparableCodes: raw.comparableCodes,
+    listingDate: raw.listingDate,
+    earliestRedeemDate: raw.earliestRedeemDate,
+    datesConfirmed: true,
+  };
+}
+
+const AGENCY_FULL: AgencyFullRaw[] = [
+  {
+    name: '阳光金增利稳健天天购46号（90天最低持有）D',
+    code: 'EW8972D',
+    manager: '光大理财',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-25',
+    subscribeEnd: '2026-12-28',
+    establishDate: '2026-12-29',
+    termText: '90天',
+    termDays: 90,
+    earliestRedeemDate: '2027-03-29',
+    listingDate: '2026-12-25',
+    benchmarkText: '中债-新综合全价（1年以下）指数',
+    comparableCodes: ['2501260182', '2501260797', '2501260058', '2501250677'],
+  },
+  {
+    name: '半年鑫最短持有期107号A',
+    code: '2501261525',
+    manager: '浦银理财',
+    riskLevel: 'R2',
+    minBuy: '1元起购',
+    subscribeStart: '2026-12-25',
+    subscribeEnd: '2026-12-28',
+    establishDate: '2026-12-29',
+    termText: '180天',
+    termDays: 180,
+    earliestRedeemDate: '2027-06-28',
+    listingDate: '2026-12-24',
+    benchmarkText: '中债-综合财富（1年以下）指数收益率×50%',
+    comparableCodes: ['2501250677', '2501260058', '5811221121'],
+  },
+];
+
+interface AgencyListingRaw {
+  name: string;
+  code: string;
+  manager: string;
+  listingDate: string;
+  termText?: string;
+  termDays?: number;
+}
+
+/** 中国银行代销 · 从「中行官网代销净值列表」发现的新上架产品（募集期/期限以中行 App 为准） */
+function agencyListingNew(raw: AgencyListingRaw): IpoNewProduct {
+  return {
+    id: raw.code,
+    name: raw.name,
+    code: raw.code,
+    regCode: null,
+    manager: raw.manager,
+    channel: '中国银行代销',
+    saleType: '代销',
+    strategy: '固收稳健',
+    openType: openTypeFromName(raw.name),
+    riskLevel: null,
+    minBuy: '以中行 App 为准',
+    subscribeStart: raw.listingDate,
+    subscribeEnd: raw.listingDate,
+    establishDate: '',
+    maturityDate: null,
+    termText: raw.termText ?? '以说明书为准',
+    termDays: raw.termDays ?? null,
+    benchmarkText: null,
+    sourceUrl: BOC_NAV_URL,
+    comparableCodes: [],
+    listingDate: raw.listingDate,
+    earliestRedeemDate: null,
+    datesConfirmed: false,
+  };
+}
+
+const AGENCY_LISTING: AgencyListingRaw[] = [
+  { name: '阳光金安心计划260期（封闭式）D', code: 'EW10638D', manager: '光大理财', listingDate: '2026-12-24' },
+  { name: '（与时同行财富季）阳光金安心计划259期（封闭式）D', code: 'EW10637D', manager: '光大理财', listingDate: '2026-12-23' },
+  { name: '季季鑫封闭式933号A', code: '2301984594', manager: '浦银理财', listingDate: '2026-12-21' },
+  { name: '季季鑫封闭式836号A', code: '2301984509', manager: '浦银理财', listingDate: '2026-12-23' },
+  { name: '多季鑫封闭式377号A', code: '2301984057', manager: '浦银理财', listingDate: '2026-12-21' },
+  { name: '多季鑫封闭式40号A', code: '2301264926', manager: '浦银理财', listingDate: '2026-12-21' },
+  { name: '广银理财幸福添利增益封闭式固定收益类公募理财产品第160号', code: '1XFTLZY0160A', manager: '广银理财', listingDate: '2026-12-25' },
+  { name: '广银理财幸福添利增益封闭式固定收益类公募理财产品第197号', code: '1XFTLZY0197A', manager: '广银理财', listingDate: '2026-12-25' },
+  { name: '广银理财幸福添利增益封闭式固定收益类公募理财产品第163号', code: '1XFTLZY0163A', manager: '广银理财', listingDate: '2026-12-24' },
+  { name: '广银理财幸福添利增益封闭式固定收益类公募理财产品第214号', code: '1XFTLZY0214A', manager: '广银理财', listingDate: '2026-12-24' },
+  { name: '兴银理财稳利安盈封闭式2026年278期固收类理财产品', code: '9A26278B', manager: '兴银理财', listingDate: '2026-12-24' },
+  { name: '兴银理财稳利安盈封闭式5002期固收类理财产品', code: '3A05002A', manager: '兴银理财', listingDate: '2026-12-24' },
+  { name: '兴银理财稳利安盈封闭式5011期固收类理财产品', code: '3A05011E', manager: '兴银理财', listingDate: '2026-12-24' },
+  { name: '汇华理财-财富灯塔稳享封闭式固定收益类理财产品26221期', code: 'DT1H26221', manager: '汇华理财', listingDate: '2026-12-24' },
+  { name: '汇华理财-财富灯塔稳享封闭式固定收益类理财产品26237期', code: 'DT1H26237A', manager: '汇华理财', listingDate: '2026-12-24' },
+  { name: '汇华理财-财富灯塔稳享封闭式固定收益类理财产品26241期', code: 'DT1H26241A', manager: '汇华理财', listingDate: '2026-12-24' },
+  {
+    name: '（浙富-红船启航）华夏理财固收纯债封闭式612号169天',
+    code: '26111348',
+    manager: '华夏理财',
+    listingDate: '2026-12-24',
+    termText: '169天',
+    termDays: 169,
+  },
+  { name: '（与时同行财富季）工银理财·稳益固收类封闭式产品（26G6841J）', code: '26G6841J', manager: '工银理财', listingDate: '2026-12-23' },
+];
+
+export const IPO_SNAPSHOT: IpoSnapshot = {
+  meta: {
+    sourceName: '多源公开披露（中银理财官网 · 中国银行代销净值 · 交银理财官网 / 浦银理财官网可比样本）',
+    sourceUrl: `${OFFICIAL}/html/2/151/184/index.html`,
+    regulatorUrl: CHINAWEALTH_URL,
+    capturedAt: '2026-12-25T21:20:00+08:00',
+    isLive: false,
+    note: '官网无面向个人开发者的开放 API，浏览器直接跨域抓取会被拦截；本页默认展示已核实的公开信息快照。',
+    sources: [
+      {
+        id: 'bocwm',
+        name: '中银理财官网',
+        url: `${OFFICIAL}/html/2/151/184/index.html`,
+        ok: true,
+        count: ZIYING.length,
+        message: '官网「新品速递 / 在售产品」公开接口 + 产品详情页逐只核对',
+      },
+      {
+        id: 'boc-nav',
+        name: '中国银行代销净值',
+        url: BOC_NAV_URL,
+        ok: true,
+        count: AGENCY_FULL.length + AGENCY_LISTING.length,
+        message: '中行官网「代销理财产品净值」列表（全部 200 页）发现代销新品上架，覆盖光大/浦银/交银/广银/兴银/汇华/工银/华夏等',
+      },
+      {
+        id: 'bocomm',
+        name: '交银理财官网',
+        url: `${BOCOM_ORIGIN}/`,
+        ok: true,
+        count: 5,
+        message: '交银理财官网产品详情 / 过往业绩接口，用于明细核对与可比样本',
+      },
+      {
+        id: 'spdb',
+        name: '浦银理财官网',
+        url: `${SPDB_ORIGIN}/financialProducts/`,
+        ok: true,
+        count: 4,
+        message: '浦银理财官网产品目录 / 过往业绩接口（chlid 1009），用于可比样本',
+      },
+      {
+        id: 'cebwm',
+        name: '光大理财官网',
+        url: 'https://www.cebwm.com/',
+        ok: false,
+        count: 0,
+        message: '官网有访问验证（瑞数），本 App 不绕过；光大新品通过中国银行代销净值列表发现，明细以中行 App 为准',
+      },
+    ],
+  },
+  products: [
+    ...ZIYING.map(selfNew),
+    ...AGENCY_FULL.map(agencyFullNew),
+    ...AGENCY_LISTING.map(agencyListingNew),
+  ],
+};
+
+/** 全部可比产品（供实时刷新时按策略/期限重新匹配） */
+export const IPO_COMPARABLE_LIST: IpoComparable[] = Object.values(IPO_COMPARABLE_LIBRARY);
+
+export function strategyLabel(strategy: IpoStrategy): string {
+  switch (strategy) {
+    case '打新策略':
+      return '打新策略';
+    case '红利策略':
+      return '红利策略';
+    case '优嘉封闭':
+      return '优嘉系列';
+    case '高评级安盈':
+      return '高评级安盈';
+    case '固收稳健':
+      return '固收稳健';
+    default:
+      return '固收增强';
+  }
+}
