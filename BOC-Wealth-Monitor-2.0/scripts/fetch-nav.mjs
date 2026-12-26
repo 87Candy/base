@@ -259,6 +259,36 @@ async function loadHistoryStore() {
   return store;
 }
 
+/**
+ * 解析历史点 [date, nav] 或 [date, nav, wan]（wan = 官方每万份收益，仅现金管理类有）
+ * 返回 [nav, wan|null]；无效点返回 null
+ */
+function parseHistoryPoint(point) {
+  if (!Array.isArray(point) || typeof point[0] !== 'string') return null;
+  if (!Number.isFinite(point[1]) || point[1] <= 0) return null;
+  const wan = Number.isFinite(point[2]) && point[2] > 0 ? point[2] : null;
+  return [point[1], wan];
+}
+
+/** 历史点输出格式：有官方万份收益时存 3 元组，否则保持 2 元组（兼容旧数据/控制体积） */
+function formatHistoryPoint(date, nav, wan) {
+  return wan ? [date, nav, wan] : [date, nav];
+}
+
+/**
+ * 写对外分片：内容（items）与上次一致时沿用旧 updatedAt，避免仅时间戳变化造成全量重写
+ */
+async function writePublicShard(filePath, meta, items, updatedAt) {
+  const prev = await readJson(filePath, null);
+  const stableUpdatedAt =
+    prev &&
+    prev.updatedAt &&
+    JSON.stringify(prev.items) === JSON.stringify(items)
+      ? prev.updatedAt
+      : updatedAt;
+  await writeJson(filePath, { updatedAt: stableUpdatedAt, ...meta, items });
+}
+
 function computePeriodYield(points, days) {
   if (points.length < 2) return null;
   const last = points[points.length - 1];
@@ -320,26 +350,31 @@ async function main() {
     const prefix = codePrefix(code);
     const historyObj = ensureOut(prefix);
     const prevPoints = Array.isArray(historyObj[code]) ? historyObj[code] : [];
-    const map = new Map();
+    const map = new Map(); // date -> [nav, wan|null]
     for (const point of prevPoints) {
-      if (Array.isArray(point) && typeof point[0] === 'string' && Number.isFinite(point[1]) && point[1] > 0) {
-        if (point[0] >= cutoff) map.set(point[0], point[1]);
-      }
+      const parsed = parseHistoryPoint(point);
+      if (parsed && point[0] >= cutoff) map.set(point[0], parsed);
     }
     // 长期无更新的产品（最新净值日早于保留窗口）至少保留最近一个旧点，避免每天重复计数
     if (map.size === 0) {
       for (let i = prevPoints.length - 1; i >= 0; i -= 1) {
-        const point = prevPoints[i];
-        if (Array.isArray(point) && typeof point[0] === 'string' && Number.isFinite(point[1]) && point[1] > 0) {
-          map.set(point[0], point[1]);
+        const parsed = parseHistoryPoint(prevPoints[i]);
+        if (parsed) {
+          map.set(prevPoints[i][0], parsed);
           break;
         }
       }
     }
-    const prevNav = map.get(row.date);
-    if (prevNav === undefined || prevNav !== row.nav) updatedPoints += 1;
-    map.set(row.date, row.nav);
-    const points = [...map.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-MAX_POINTS_PER_CODE);
+    const prev = map.get(row.date);
+    const prevWan = prev ? prev[1] : null;
+    // 现金管理类产品的净值恒为 1 不变，只有官方每万份收益会变，因此 wan 变化也算新净值点
+    if (!prev || prev[0] !== row.nav || prevWan !== (row.wan ?? null)) updatedPoints += 1;
+    const wan = row.wan ?? prevWan ?? null;
+    map.set(row.date, [row.nav, wan]);
+    const points = [...map.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .slice(-MAX_POINTS_PER_CODE)
+      .map(([date, [nav, pointWan]]) => formatHistoryPoint(date, nav, pointWan));
     historyObj[code] = points;
 
     const y7 = computePeriodYield(points, 7);
@@ -386,23 +421,24 @@ async function main() {
     const items = published.get(prefix);
     const sortedItems = {};
     for (const code of Object.keys(items).sort()) sortedItems[code] = items[code];
-    const shardPath = path.join(PUBLIC_DIR, 'latest', `${prefix}.json`);
     const shardDate = maxDateByPrefix.get(prefix) ?? null;
-    const prevShard = await readJson(shardPath, null);
-    // 分片内容与上次一致时沿用旧的 updatedAt，避免仅因时间戳变化而重写全部 112 个分片
-    const shardUpdatedAt =
-      prevShard &&
-      prevShard.updatedAt &&
-      prevShard.latestDate === shardDate &&
-      JSON.stringify(prevShard.items) === JSON.stringify(sortedItems)
-        ? prevShard.updatedAt
-        : updatedAt;
-    await writeJson(shardPath, {
-      updatedAt: shardUpdatedAt,
-      prefix,
-      latestDate: shardDate,
-      items: sortedItems,
-    });
+    await writePublicShard(
+      path.join(PUBLIC_DIR, 'latest', `${prefix}.json`),
+      { prefix, latestDate: shardDate },
+      sortedItems,
+      updatedAt,
+    );
+
+    // 对外发布滚动历史（每日净值/官方万份收益，最多 50 天），供每周持仓金币表等统计使用
+    const historyObj = storeOut.get(prefix) ?? {};
+    const sortedHistory = {};
+    for (const code of Object.keys(historyObj).sort()) sortedHistory[code] = historyObj[code];
+    await writePublicShard(
+      path.join(PUBLIC_DIR, 'history', `${prefix}.json`),
+      { prefix, historyDays: HISTORY_KEEP_DAYS },
+      sortedHistory,
+      updatedAt,
+    );
   }
 
   let latestDate = null;
