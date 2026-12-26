@@ -12,6 +12,8 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import http from 'node:http';
+import https from 'node:https';
 
 const ORIGIN = 'https://www.bankofchina.com';
 const LIST_PATH = '/sourcedb/srfd6_2024/';
@@ -77,28 +79,67 @@ function addDaysISO(iso, days) {
 const round2 = (n) => Math.round(n * 100) / 100;
 const round4 = (n) => Math.round(n * 10000) / 10000;
 
-async function fetchText(url) {
-  let lastError = null;
-  for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+/**
+ * 显式使用 IPv4 的 https 请求：
+ * GitHub Actions 等纯 IPv4 环境里 DNS 会同时返回 IPv6 地址，Node 内置 fetch / https.get
+ * 可能先连 IPv6 导致 ENETUNREACH / ETIMEDOUT（curl 能自动回退，Node 不一定）；
+ * 这里固定 family: 4 以保证云端定时任务稳定抓到官网页面。
+ */
+function httpGetText(url, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    let target;
     try {
-      const res = await fetch(url, {
+      target = new URL(url);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const client = target.protocol === 'http:' ? http : https;
+    const req = client.request(
+      target,
+      {
+        method: 'GET',
+        family: 4,
+        timeout: FETCH_TIMEOUT_MS,
         headers: {
           'User-Agent': UA,
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
           Referer: SOURCE_URL,
         },
-        signal: controller.signal,
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.text();
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400 && res.headers.location && redirects < 3) {
+          res.resume();
+          resolve(httpGetText(new URL(res.headers.location, target).href, redirects + 1));
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          reject(new Error(`HTTP ${status}`));
+          return;
+        }
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        res.on('error', reject);
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('请求超时')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function fetchText(url) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
+    try {
+      return await httpGetText(url);
     } catch (error) {
       lastError = error;
       if (attempt < RETRIES) await sleep(800 * (attempt + 1));
-    } finally {
-      clearTimeout(timer);
     }
   }
   throw lastError ?? new Error('fetch failed');
@@ -274,7 +315,18 @@ async function main() {
         if (point[0] >= cutoff) map.set(point[0], point[1]);
       }
     }
-    if (map.get(row.date) !== row.nav) updatedPoints += 1;
+    // 长期无更新的产品（最新净值日早于保留窗口）至少保留最近一个旧点，避免每天重复计数
+    if (map.size === 0) {
+      for (let i = prevPoints.length - 1; i >= 0; i -= 1) {
+        const point = prevPoints[i];
+        if (Array.isArray(point) && typeof point[0] === 'string' && Number.isFinite(point[1]) && point[1] > 0) {
+          map.set(point[0], point[1]);
+          break;
+        }
+      }
+    }
+    const prevNav = map.get(row.date);
+    if (prevNav === undefined || prevNav !== row.nav) updatedPoints += 1;
     map.set(row.date, row.nav);
     const points = [...map.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-MAX_POINTS_PER_CODE);
     historyObj[code] = points;
