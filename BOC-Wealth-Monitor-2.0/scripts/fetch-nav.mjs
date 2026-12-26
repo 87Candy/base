@@ -226,8 +226,17 @@ async function readJson(filePath, fallback) {
 }
 
 async function writeJson(filePath, data) {
+  const text = JSON.stringify(data);
+  // 内容未变则跳过写入，避免每次运行都产生 1.5MB 的无效提交（保持仓库体积可控，同时只在无变化时不动文件）
+  try {
+    const prev = await fs.readFile(filePath, 'utf8');
+    if (prev === text) return false;
+  } catch {
+    // 文件不存在：继续写
+  }
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(data), 'utf8');
+  await fs.writeFile(filePath, text, 'utf8');
+  return true;
 }
 
 async function loadHistoryStore() {
@@ -375,10 +384,21 @@ async function main() {
     const items = published.get(prefix);
     const sortedItems = {};
     for (const code of Object.keys(items).sort()) sortedItems[code] = items[code];
-    await writeJson(path.join(PUBLIC_DIR, 'latest', `${prefix}.json`), {
-      updatedAt,
+    const shardPath = path.join(PUBLIC_DIR, 'latest', `${prefix}.json`);
+    const shardDate = maxDateByPrefix.get(prefix) ?? null;
+    const prevShard = await readJson(shardPath, null);
+    // 分片内容与上次一致时沿用旧的 updatedAt，避免仅因时间戳变化而重写全部 112 个分片
+    const shardUpdatedAt =
+      prevShard &&
+      prevShard.updatedAt &&
+      prevShard.latestDate === shardDate &&
+      JSON.stringify(prevShard.items) === JSON.stringify(sortedItems)
+        ? prevShard.updatedAt
+        : updatedAt;
+    await writeJson(shardPath, {
+      updatedAt: shardUpdatedAt,
       prefix,
-      latestDate: maxDateByPrefix.get(prefix) ?? null,
+      latestDate: shardDate,
       items: sortedItems,
     });
   }
