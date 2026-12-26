@@ -7,6 +7,7 @@ import type {
   Product,
 } from '../types';
 import { DEFAULT_SETTINGS, MOCK_HOLDINGS, MOCK_NAV_HISTORY, MOCK_PRODUCTS } from '../data/mock';
+import { correctProductName } from './ocrCorrect';
 
 const DB_KEY = 'net-value-watch:v1';
 
@@ -126,6 +127,27 @@ export function seedState(): LocalDatabaseState {
   };
 }
 
+export function normalizeState(parsed: Partial<LocalDatabaseState>): LocalDatabaseState {
+  return {
+    // 历史 OCR 误识别写入的产品名（如「招害」）在加载时一并纠正
+    products: (parsed.products ?? structuredClone(MOCK_PRODUCTS)).map((p) => {
+      const name = correctProductName(p.name);
+      return name === p.name ? p : { ...p, name };
+    }),
+    holdings: parsed.holdings ?? structuredClone(MOCK_HOLDINGS),
+    navHistory: parsed.navHistory ?? structuredClone(MOCK_NAV_HISTORY),
+    watchlist: parsed.watchlist ?? [],
+    ipoSnapshot: parsed.ipoSnapshot ?? null,
+    settings: {
+      ...structuredClone(DEFAULT_SETTINGS),
+      ...(parsed.settings ?? {}),
+      sources: { ...DEFAULT_SETTINGS.sources, ...(parsed.settings?.sources ?? {}) },
+      fetch: { ...DEFAULT_SETTINGS.fetch, ...(parsed.settings?.fetch ?? {}) },
+      calc: { ...DEFAULT_SETTINGS.calc, ...(parsed.settings?.calc ?? {}) },
+    },
+  };
+}
+
 export class LocalRepository {
   private cache: LocalDatabaseState | null = null;
   private kvInstance: KVStore | null = null;
@@ -170,20 +192,7 @@ export class LocalRepository {
     }
     try {
       const parsed = JSON.parse(raw) as Partial<LocalDatabaseState>;
-      this.cache = {
-        products: parsed.products ?? MOCK_PRODUCTS,
-        holdings: parsed.holdings ?? MOCK_HOLDINGS,
-        navHistory: parsed.navHistory ?? MOCK_NAV_HISTORY,
-        watchlist: parsed.watchlist ?? [],
-        ipoSnapshot: parsed.ipoSnapshot ?? null,
-        settings: {
-          ...structuredClone(DEFAULT_SETTINGS),
-          ...(parsed.settings ?? {}),
-          sources: { ...DEFAULT_SETTINGS.sources, ...(parsed.settings?.sources ?? {}) },
-          fetch: { ...DEFAULT_SETTINGS.fetch, ...(parsed.settings?.fetch ?? {}) },
-          calc: { ...DEFAULT_SETTINGS.calc, ...(parsed.settings?.calc ?? {}) },
-        },
-      };
+      this.cache = normalizeState(parsed);
     } catch {
       this.cache = seedState();
       await this.persist();
@@ -197,6 +206,12 @@ export class LocalRepository {
 
   async saveState(state: LocalDatabaseState): Promise<void> {
     this.cache = state;
+    await this.persist();
+  }
+
+  /** 用云端数据整体替换本机状态（不视为用户本机改动；是否待同步由调用方管理） */
+  async replaceState(state: LocalDatabaseState): Promise<void> {
+    this.cache = normalizeState(state);
     await this.persist();
   }
 
@@ -302,20 +317,7 @@ export class LocalRepository {
     if (!Array.isArray(parsed.products) || !Array.isArray(parsed.holdings)) {
       throw new Error('备份文件格式不正确');
     }
-    await this.saveState({
-      products: parsed.products,
-      holdings: parsed.holdings,
-      navHistory: parsed.navHistory ?? [],
-      watchlist: parsed.watchlist ?? [],
-      ipoSnapshot: parsed.ipoSnapshot ?? null,
-      settings: {
-        ...structuredClone(DEFAULT_SETTINGS),
-        ...(parsed.settings ?? {}),
-        sources: { ...DEFAULT_SETTINGS.sources, ...(parsed.settings?.sources ?? {}) },
-        fetch: { ...DEFAULT_SETTINGS.fetch, ...(parsed.settings?.fetch ?? {}) },
-        calc: { ...DEFAULT_SETTINGS.calc, ...(parsed.settings?.calc ?? {}) },
-      },
-    });
+    await this.saveState(normalizeState(parsed));
   }
 
   async clearAll(): Promise<void> {

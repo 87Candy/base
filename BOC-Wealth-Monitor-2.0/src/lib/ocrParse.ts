@@ -1,5 +1,6 @@
 import type { HoldingStatus } from '../types';
 import { todayISO } from './format';
+import { correctOcrText } from './ocrCorrect';
 
 /**
  * 银行 App 持仓详情截图 OCR 文本解析结果。
@@ -23,6 +24,8 @@ export interface OcrParsedFields {
   tenThousandYield?: number;
   maturityDate?: string;
   status?: HoldingStatus;
+  /** 是否对 OCR 结果做过形近字/固定错词纠正 */
+  autoCorrected?: boolean;
   /** 成功识别的字段说明（用于界面展示） */
   recognized: string[];
 }
@@ -53,6 +56,16 @@ function normalizeText(raw: string): string {
   s = s.replace(
     /(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/g,
     (_, y: string, m: string, d: string) => `${y}/${m}/${d}`,
+  );
+  // OCR 偶尔会把年份多识别一位（如「2027/01/22」→「20271/01/22」），仅在月份/日期合法时修正
+  s = s.replace(
+    /(^|\D)(20\d{2})\d\s*([/\-.])\s*(\d{1,2})\s*\3\s*(\d{1,2})(?!\d)/g,
+    (m, prefix: string, y: string, sep: string, mo: string, d: string) => {
+      const month = Number(mo);
+      const day = Number(d);
+      if (month < 1 || month > 12 || day < 1 || day > 31) return m;
+      return `${prefix}${y}${sep}${mo}${sep}${d}`;
+    },
   );
   return s;
 }
@@ -139,23 +152,9 @@ function isNoiseLine(line: string): boolean {
   );
 }
 
-/**
- * 理财名称中常见的 OCR 形近字纠正。
- * 仅收录高置信度、不会误伤正常词语的组合（如「国收」不是正常产品词，应为「固收」）。
- */
-const OCR_TERM_FIXES: [RegExp, string][] = [
-  [/国收/g, '固收'],
-  [/纯愤/g, '纯债'],
-  [/增虽|增弦/g, '增强'],
-  [/轮劫|轮幼/g, '轮动'],
-  [/策路|策咯/g, '策略'],
-  [/持育期|持有朋/g, '持有期'],
-];
-
+/** 理财名词纠错，规则见 ocrCorrect.ts（如「招害」→「招睿」） */
 function fixOcrTerms(raw: string): string {
-  let s = raw;
-  for (const [re, to] of OCR_TERM_FIXES) s = s.replace(re, to);
-  return s;
+  return correctOcrText(raw);
 }
 
 function cleanName(line: string): string {
@@ -407,8 +406,10 @@ function round(n: number, digits: number): number {
  * 解析不到或不确定的字段保持 undefined，由用户在表单中手动补全。
  */
 export function parseHoldingText(rawText: string): OcrParsedFields {
-  const text = normalizeText(rawText);
+  const normalized = normalizeText(rawText);
+  const text = fixOcrTerms(normalized);
   const result: OcrParsedFields = { recognized: [] };
+  if (text !== normalized) result.autoCorrected = true;
 
   const code = extractCode(text);
   const name = extractName(text);

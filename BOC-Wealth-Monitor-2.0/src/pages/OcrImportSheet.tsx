@@ -229,6 +229,9 @@ export function OcrImportSheet({
               </div>
               <div className="divide-y divide-[#F4F5F7]">
                 <Row label="产品名称" value={fields.name ?? '未识别，可在下一步填写'} />
+                {fields.autoCorrected && (
+                  <Row label="错字纠正" value="已自动纠正常见形近字（如 招害 → 招睿）" />
+                )}
                 <Row label="产品代码" value={fields.code ?? '未识别'} />
                 {fields.channel && <Row label="渠道" value={fields.channel} />}
                 <Row
