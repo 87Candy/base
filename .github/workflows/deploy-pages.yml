@@ -8,9 +8,8 @@ on:
     paths:
       - '.github/workflows/deploy-pages.yml'
       - 'BOC-Wealth-Monitor-2.0/**'
-    paths-ignore:
-      - 'BOC-Wealth-Monitor-2.0/nav-store/**'
-      - 'BOC-Wealth-Monitor-2.0/public/data/**'
+      - '!BOC-Wealth-Monitor-2.0/nav-store/**'
+      - '!BOC-Wealth-Monitor-2.0/public/data/**'
   schedule:
     # 北京时间 12:30 与 23:30 每天各抓取一次（GitHub cron 使用 UTC）
     - cron: '30 4 * * *'
