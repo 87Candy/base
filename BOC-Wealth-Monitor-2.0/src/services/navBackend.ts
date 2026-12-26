@@ -1,0 +1,291 @@
+import type { LocalDatabaseState, NavHistory, Product } from '../types';
+import type { LocalRepository } from '../lib/storage';
+import { computeMetricsFromHistory } from '../lib/calc';
+
+/**
+ * 云端净值后端（由 GitHub Actions 每日定时抓取中国银行官网公开净值列表后生成的静态 JSON）：
+ * - 数据为全部公开披露的代销理财产品最新净值（约 9500+ 只），不包含任何个人持仓信息；
+ * - 按产品代码前两位分片，App 只拉取自己持仓/关注产品所在的分片；
+ * - 跨域由 GitHub Pages 的 Access-Control-Allow-Origin: * 放行。
+ */
+export const NAV_BACKEND_BASE =
+  ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_NAV_BACKEND_BASE ?? '')
+    .replace(/\/+$/, '') || 'https://87candy.github.io/base/data/nav';
+
+const META_KEY = 'net-value-watch:nav-backend';
+const AUTO_INTERVAL_MS = 60 * 60 * 1000;
+const RETRY_INTERVAL_MS = 15 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 15000;
+
+interface BackendMeta {
+  checkedAt?: number;
+  lastAttemptOk?: boolean;
+  okAt?: number;
+  latestDate?: string | null;
+}
+
+function readMeta(): BackendMeta {
+  try {
+    const raw = window.localStorage.getItem(META_KEY);
+    return raw ? (JSON.parse(raw) as BackendMeta) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeMeta(meta: BackendMeta): void {
+  try {
+    window.localStorage.setItem(META_KEY, JSON.stringify(meta));
+  } catch {
+    // 隐私模式等无法写入时忽略
+  }
+}
+
+/** 距上次检查超过间隔才自动同步（成功 1 小时、失败 15 分钟） */
+export function shouldAutoSyncNav(now = Date.now()): boolean {
+  const meta = readMeta();
+  if (!meta.checkedAt) return true;
+  const interval = meta.lastAttemptOk ? AUTO_INTERVAL_MS : RETRY_INTERVAL_MS;
+  return now - meta.checkedAt > interval;
+}
+
+export function readNavBackendMeta(): { latestDate: string | null; okAt: string | null } {
+  const meta = readMeta();
+  return {
+    latestDate: meta.latestDate ?? null,
+    okAt: meta.okAt ? new Date(meta.okAt).toISOString() : null,
+  };
+}
+
+export interface BackendQuote {
+  code: string;
+  name: string;
+  nav: number;
+  navDate: string;
+  accNav: number | null;
+  /** 官方每万份收益（仅现金管理类产品有值） */
+  wan: number | null;
+  /** 官方日净值增长率（%） */
+  dailyChange: number | null;
+  /** 云端按历史净值算出的 7 日 / 14 日区间收益（%），历史不足时为 null */
+  yield7d: number | null;
+  yield14d: number | null;
+}
+
+export interface BackendSyncResult {
+  ok: boolean;
+  updated: number;
+  latestDate: string | null;
+  missing: string[];
+  message: string;
+}
+
+/** 与抓取脚本 codePrefix 保持一致：取产品代码前两位大写字母数字 */
+export function codePrefix(code: string): string {
+  const norm = String(code ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return (norm + '__').slice(0, 2);
+}
+
+function numOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** 数据源候选：优先云端 GitHub Pages 定时产物；失败时退回同源 data/nav（随构建打包的快照 / 本地预览） */
+function backendBases(): string[] {
+  const bases = [NAV_BACKEND_BASE];
+  try {
+    const local = new URL('data/nav/', document.baseURI).href.replace(/\/+$/, '');
+    if (!bases.includes(local)) bases.push(local);
+  } catch {
+    // 非浏览器环境忽略
+  }
+  return bases;
+}
+
+async function fetchJson(url: string): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 按代码拉取对应分片中的最新净值；所有分片都失败时抛错 */
+export async function fetchBackendQuotes(codes: string[]): Promise<Map<string, BackendQuote>> {
+  const unique = [...new Set(codes.map((c) => c.trim()).filter(Boolean))];
+  const byPrefix = new Map<string, string[]>();
+  for (const code of unique) {
+    const prefix = codePrefix(code);
+    const list = byPrefix.get(prefix);
+    if (list) list.push(code);
+    else byPrefix.set(prefix, [code]);
+  }
+
+  const quotes = new Map<string, BackendQuote>();
+  const bases = backendBases();
+  let success = 0;
+  let lastError: unknown = null;
+
+  await Promise.all(
+    [...byPrefix.entries()].map(async ([prefix, list]) => {
+      let json: { items?: Record<string, unknown[]> } | null = null;
+      for (const base of bases) {
+        try {
+          json = (await fetchJson(`${base}/latest/${prefix}.json`)) as {
+            items?: Record<string, unknown[]>;
+          };
+          break;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (!json) return;
+      success += 1;
+      const items = json.items ?? {};
+      for (const code of list) {
+        const raw = items[code] ?? items[code.toUpperCase()] ?? items[code.toLowerCase()];
+        if (!Array.isArray(raw)) continue;
+        const [name, nav, date, accNav, wan, chg, y7, y14] = raw;
+        const navNum = numOrNull(nav);
+        if (
+          navNum === null ||
+          !(navNum > 0) ||
+          typeof date !== 'string' ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(date)
+        ) {
+          continue;
+        }
+        quotes.set(code, {
+          code,
+          name: typeof name === 'string' ? name : '',
+          nav: navNum,
+          navDate: date,
+          accNav: numOrNull(accNav),
+          wan: numOrNull(wan),
+          dailyChange: numOrNull(chg),
+          yield7d: numOrNull(y7),
+          yield14d: numOrNull(y14),
+        });
+      }
+    }),
+  );
+
+  if (success === 0) {
+    throw lastError instanceof Error ? lastError : new Error('云端净值数据暂不可用');
+  }
+  return quotes;
+}
+
+/**
+ * 用云端公开净值刷新本机产品（只更新净值/日期/7 日/14 日/万收，不动持仓份额与本金）：
+ * - 云端净值日期不早于本机时才覆盖（避免用旧数据倒退）；
+ * - 把该净值点并入本机净值历史（同日覆盖），供走势图与手动更新继续使用；
+ * - 7/14 日收益优先用云端按累计历史算出的值，其次按合并后的本机历史计算，最后保留原值；
+ * - 万份收益优先用官网明确值，其次保留原值，最后由相邻净值估算。
+ */
+export async function syncNavFromBackend(repo: LocalRepository): Promise<BackendSyncResult> {
+  const state: LocalDatabaseState = await repo.load();
+  const codes = state.products.map((p) => p.code).filter(Boolean);
+  if (codes.length === 0) {
+    return { ok: true, updated: 0, latestDate: null, missing: [], message: '暂无产品' };
+  }
+
+  let quotes: Map<string, BackendQuote>;
+  try {
+    quotes = await fetchBackendQuotes(codes);
+  } catch {
+    writeMeta({ ...readMeta(), checkedAt: Date.now(), lastAttemptOk: false });
+    return {
+      ok: false,
+      updated: 0,
+      latestDate: null,
+      missing: codes,
+      message: '云端净值暂不可用（网络受限或尚未发布），已继续使用本机数据',
+    };
+  }
+
+  let updated = 0;
+  let latestDate: string | null = null;
+  const missing: string[] = [];
+  const updatedNames: string[] = [];
+
+  for (const product of [...state.products]) {
+    const quote = quotes.get(product.code);
+    if (!quote) {
+      missing.push(product.code);
+      continue;
+    }
+    if (quote.navDate > (latestDate ?? '')) latestDate = quote.navDate;
+    if (quote.navDate < product.navDate) continue;
+
+    const history = state.navHistory.filter((n) => n.productId === product.id);
+    const samePoint = history.find((n) => n.date === quote.navDate);
+    const merged: NavHistory[] = history.filter((n) => n.date !== quote.navDate);
+    merged.push({
+      id: `nav-${product.id}-${quote.navDate}`,
+      productId: product.id,
+      date: quote.navDate,
+      nav: quote.nav,
+      tenThousandYield: null,
+    });
+    merged.sort((a, b) => a.date.localeCompare(b.date));
+
+    const computed = computeMetricsFromHistory(merged, state.settings.calc);
+    const nextYield7d = quote.yield7d ?? computed.yield7d ?? product.yield7d;
+    const nextYield14d = quote.yield14d ?? computed.yield14d ?? product.yield14d;
+    const nextWan = quote.wan ?? product.tenThousandYield ?? computed.tenThousandYield;
+
+    const navChanged = product.navLatest !== quote.nav || product.navDate !== quote.navDate;
+    const metricsChanged =
+      product.yield7d !== nextYield7d ||
+      product.yield14d !== nextYield14d ||
+      product.tenThousandYield !== nextWan;
+    const historyChanged =
+      !samePoint ||
+      samePoint.nav !== quote.nav ||
+      (samePoint.tenThousandYield ?? null) !== (nextWan ?? null);
+    if (!navChanged && !metricsChanged && !historyChanged) continue;
+
+    const next: Product = {
+      ...product,
+      navLatest: quote.nav,
+      navDate: quote.navDate,
+      yield7d: nextYield7d,
+      yield14d: nextYield14d,
+      tenThousandYield: nextWan,
+    };
+    await repo.upsertProduct(next);
+    if (historyChanged) {
+      await repo.replaceNavHistory(
+        product.id,
+        merged.map((n) => (n.date === quote.navDate ? { ...n, tenThousandYield: nextWan } : n)),
+      );
+    }
+    updated += 1;
+    if (!updatedNames.includes(product.name)) updatedNames.push(product.name);
+  }
+
+  writeMeta({
+    ...readMeta(),
+    checkedAt: Date.now(),
+    lastAttemptOk: true,
+    okAt: Date.now(),
+    latestDate,
+  });
+
+  if (updated > 0) {
+    await repo.updateSettings({ lastRefreshAt: new Date().toISOString() });
+  }
+
+  const dateLabel = latestDate ? `（最新净值日 ${latestDate}）` : '';
+  const message =
+    updated > 0
+      ? `已从云端抓取更新 ${updated} 只产品净值${dateLabel}，收益与年化已重算`
+      : `云端净值已是最新${dateLabel}`;
+
+  return { ok: true, updated, latestDate, missing, message };
+}

@@ -1,5 +1,6 @@
-# 手动触发也可在 Actions → 本工作流 → Run workflow 中运行
-name: Deploy 净值观察 to GitHub Pages
+# 定时抓取官网公开净值 → 合并历史 → 构建并发布 GitHub Pages
+# 也可在 Actions → 本工作流 → Run workflow 手动触发
+name: 净值观察 · 云端定时抓取净值并部署
 
 on:
   push:
@@ -7,16 +8,23 @@ on:
     paths:
       - '.github/workflows/deploy-pages.yml'
       - 'BOC-Wealth-Monitor-2.0/**'
+    paths-ignore:
+      - 'BOC-Wealth-Monitor-2.0/nav-store/**'
+      - 'BOC-Wealth-Monitor-2.0/public/data/**'
+  schedule:
+    # 北京时间 12:30 与 23:30 每天各抓取一次（GitHub cron 使用 UTC）
+    - cron: '30 4 * * *'
+    - cron: '30 15 * * *'
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -26,12 +34,33 @@ jobs:
         working-directory: BOC-Wealth-Monitor-2.0
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: BOC-Wealth-Monitor-2.0/package-lock.json
       - run: npm ci
+      - name: 抓取官网公开净值（中国银行代销理财产品净值列表，约 9500+ 只）
+        run: node scripts/fetch-nav.mjs
+      - name: 回写净值历史与最新快照（保持仓库活跃，防止定时任务被自动停用）
+        working-directory: .
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add BOC-Wealth-Monitor-2.0/nav-store BOC-Wealth-Monitor-2.0/public/data
+          if git diff --cached --quiet; then
+            echo "净值数据无变化，无需提交"
+          else
+            git commit -m "chore(nav): 云端定时抓取官网净值 $(date -u +%Y-%m-%dT%H:%MZ) [skip ci]"
+            for i in 1 2 3; do
+              if git pull --rebase --autostash origin master && git push origin HEAD:master; then
+                break
+              fi
+              sleep 3
+            done
+          fi
       - run: npm run build
       - uses: actions/upload-pages-artifact@v3
         with:

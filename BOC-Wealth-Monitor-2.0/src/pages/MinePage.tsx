@@ -1,9 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import { Database, Download, RefreshCw, Share, ShieldCheck, Trash2, Upload, Wifi, WifiOff } from 'lucide-react';
+import { Cloud, Database, Download, LogIn, LogOut, RefreshCw, Share, ShieldCheck, Trash2, Upload, Wifi, WifiOff } from 'lucide-react';
 import { useStore } from '../services/store';
 import { isIOSDevice, isStandaloneMode, subscribeOnlineStatus } from '../services/pwa';
 import { OFFICIAL_ADAPTER_SPECS } from '../adapters/SourceAdapter';
 import type { YieldMode } from '../types';
+
+function formatSyncTime(iso: string | null): string {
+  if (!iso) return '尚未同步';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '尚未同步';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 function download(filename: string, content: string, mime: string) {
   const blob = new Blob([content], { type: mime });
@@ -26,6 +34,14 @@ export function MinePage() {
     clearAll,
     showToast,
     storageMode,
+    cloudUser,
+    cloudChecked,
+    cloudSyncing,
+    cloudBusyLogin,
+    cloudLastSyncAt,
+    signInCloud,
+    signOutCloud,
+    syncCloudNow,
   } = useStore();
   const fileRef = useRef<HTMLInputElement>(null);
   const [online, setOnline] = useState(navigator.onLine);
@@ -47,9 +63,92 @@ export function MinePage() {
           <span>隐私与合规</span>
         </div>
         <p className="mt-1.5 text-[11px] leading-[17px] text-muted">
-          个人持仓仅保存在本机 {storageMode}，不上传云端；不登录、不读取银行账号密码、
-          短信验证码或账户后台数据；仅访问公开产品净值页面与打新公开披露信息，不提供申购或代销服务。
+          个人持仓默认仅保存在本机 {storageMode}；登录 WorkBuddy 账号后，持仓、净值记录与设置会同步到你的专属云端空间，
+          云端数据表按账号行级隔离（RLS），只有你登录的账号能读写自己的数据，其他人和未登录访客都读不到。
+          不读取银行账号密码、短信验证码或账户后台数据；仅访问公开产品净值页面与打新公开披露信息，不提供申购或代销服务。
         </p>
+      </div>
+
+      <div className="mt-3 rounded-[12px] bg-white p-3.5 shadow-card">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-[14px] font-semibold text-ink">
+            <Cloud className="h-4 w-4 text-brand" />
+            <span>云端同步 · 仅本人可见</span>
+          </div>
+          {cloudUser && (
+            <span
+              className={`rounded-full px-2 py-[2px] text-[10px] ${
+                cloudSyncing ? 'bg-[#FFF1E6] text-brand' : 'bg-[#EEF9F3] text-[#0FA968]'
+              }`}
+            >
+              {cloudSyncing ? '同步中…' : '已登录'}
+            </span>
+          )}
+        </div>
+        {!cloudChecked ? (
+          <p className="mt-2 text-[11px] leading-[17px] text-muted">正在检查登录状态…</p>
+        ) : !cloudUser ? (
+          <>
+            <p className="mt-1.5 text-[11px] leading-[17px] text-muted">
+              当前未登录：数据只保存在本机，换手机或清浏览器数据会丢失。登录 WorkBuddy 账号后，持仓、净值记录与设置会自动备份到你的专属云端空间，
+              换设备登录同一账号即可恢复；云端按账号隔离，仅你自己可见。
+            </p>
+            <button
+              type="button"
+              onClick={() => void signInCloud()}
+              disabled={cloudBusyLogin}
+              className="mt-2.5 flex h-[38px] w-full items-center justify-center gap-1.5 rounded-[8px] bg-brand text-[13px] font-medium text-white disabled:opacity-70"
+            >
+              <LogIn className="h-4 w-4" />
+              {cloudBusyLogin ? '正在前往 WorkBuddy 授权…' : '使用 WorkBuddy 账号登录并同步'}
+            </button>
+            <p className="mt-1.5 text-[10px] leading-[15px] text-muted">
+              未登录也可以继续离线使用；登录只用于把你自己的数据存到你自己的账号下。
+            </p>
+          </>
+        ) : (
+          <>
+            <div className="mt-2 flex items-center gap-2.5">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-brand-light to-brand text-[14px] font-semibold text-white">
+                {(cloudUser.name || cloudUser.email || '我').slice(0, 1).toUpperCase()}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-medium text-ink">
+                  {cloudUser.name || cloudUser.email || '已登录 WorkBuddy 账号'}
+                </div>
+                <div className="mt-0.5 truncate text-[10px] text-muted">
+                  {cloudSyncing ? '正在与云端同步…' : `上次同步：${formatSyncTime(cloudLastSyncAt)}`}
+                </div>
+              </div>
+            </div>
+            <div className="mt-2.5 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => void syncCloudNow()}
+                disabled={cloudSyncing}
+                className="flex h-[34px] items-center justify-center gap-1.5 rounded-[8px] bg-[#FFF3E8] text-[12px] font-medium text-brand disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${cloudSyncing ? 'animate-spin' : ''}`} />
+                立即同步
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm('退出登录后，本机数据仍保留但不再自动同步。确定退出？')) {
+                    void signOutCloud();
+                  }
+                }}
+                className="flex h-[34px] items-center justify-center gap-1.5 rounded-[8px] bg-[#F7F8FA] text-[12px] text-ink"
+              >
+                <LogOut className="h-3.5 w-3.5 text-muted" />
+                退出登录
+              </button>
+            </div>
+            <p className="mt-2 text-[10px] leading-[15px] text-muted">
+              数据仅本人可见：云端表按账号行级隔离，只有当前登录账号能读写自己的数据；每次修改会自动同步（约 1–2 秒内）。
+            </p>
+          </>
+        )}
       </div>
 
       <div className="mt-3 rounded-[12px] bg-white p-3.5 shadow-card">
@@ -88,7 +187,7 @@ export function MinePage() {
           </ol>
         )}
         <div className="mt-2 rounded-[8px] bg-[#F7F8FA] px-2.5 py-2 text-[10px] leading-[15px] text-muted">
-          本地存储：{storageMode} · 更新前请先用下方「导出 JSON」备份，避免清理浏览器数据导致丢失。
+          本地存储：{storageMode} · 未登录时清除浏览器数据会丢失，可用下方「导出 JSON」备份；登录后自动同步到云端。
         </div>
       </div>
 
@@ -181,8 +280,12 @@ export function MinePage() {
           onClick={() => void syncPublicData()}
           className="my-2.5 flex h-[36px] w-full items-center justify-center gap-1.5 rounded-[8px] bg-[#FFF3E8] text-[12px] font-medium text-brand"
         >
-          <RefreshCw className="h-3.5 w-3.5" /> 手动刷新公开数据
+          <RefreshCw className="h-3.5 w-3.5" /> 立即刷新官网净值
         </button>
+        <p className="mb-2.5 text-[10px] leading-[16px] text-muted">
+          已配置云端定时任务：每天自动抓取两次中国银行官网「代销理财产品净值」公开列表（约 9,500+ 只，含中银理财及招行、交银、兴银等代销产品），
+          打开 App 时会自动同步最新净值并重算持仓年化与 7/14 日收益；不在该列表中的产品仍可在产品详情手动补录。
+        </p>
       </div>
 
       <div className="mb-2 mt-3 px-1 text-[12px] font-semibold text-ink">计算参数</div>

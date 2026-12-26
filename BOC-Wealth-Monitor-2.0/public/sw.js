@@ -1,5 +1,5 @@
 /* 净值观察 PWA Service Worker：静态资源缓存 + 离线可打开 */
-const CACHE_NAME = 'net-value-watch-v10';
+const CACHE_NAME = 'net-value-watch-v11';
 const ROOT = new URL('./', self.registration.scope);
 const INDEX_URL = new URL('index.html', ROOT).href;
 const CORE_ASSETS = [
@@ -49,6 +49,8 @@ self.addEventListener('fetch', (event) => {
   if (/\/(bocwm|boc-nav|bocomm|spdb)-api\//.test(url.pathname)) return;
   // 云端账号/数据库接口不经过 Service Worker 缓存（动态数据）
   if (url.pathname.includes('/.cloud/')) return;
+  // 云端定时抓取的净值数据不缓存（需每次拿最新，由运行逻辑控制刷新频率）
+  if (url.pathname.includes('/data/nav/')) return;
   // 非 GET 以外（POST/PATCH 等）已在上面直接放行
 
   if (req.mode === 'navigate') {

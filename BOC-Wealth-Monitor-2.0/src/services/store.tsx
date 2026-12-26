@@ -1,11 +1,25 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import type { CloudUser } from '@tencent-ai/workbuddy-cloud-sdk';
 import type { Holding, LocalDatabaseState, NavHistory, Product, SettingsPatch } from '../types';
 import { repository, seedState } from '../lib/storage';
 import { refreshPublicData, type RefreshReport } from './dataService';
 import { refreshIpoFromOfficial, type IpoRefreshResult } from './ipoOfficial';
+import { shouldAutoSyncNav, syncNavFromBackend } from './navBackend';
 import { recalcLocalMetrics } from './recalc';
 import { calcHoldAnnualized, calcHoldDays, computeMetricsFromHistory } from '../lib/calc';
 import { todayISO } from '../lib/format';
+import {
+  cloud,
+  getCloudSession,
+  handleCloudAuthCallback,
+  markLocalDirty,
+  pushCloudState,
+  readSyncMeta,
+  reconcileCloudState,
+  signOutCloud as cloudSignOut,
+  startWorkBuddySignIn,
+  writeSyncMeta,
+} from './cloud';
 
 interface StoreContextValue {
   db: LocalDatabaseState;
@@ -36,6 +50,15 @@ interface StoreContextValue {
   clearAll: () => Promise<void>;
   syncPublicData: () => Promise<RefreshReport>;
   syncIpoData: () => Promise<IpoRefreshResult>;
+  /** 云端账号与同步状态 */
+  cloudUser: CloudUser | null;
+  cloudChecked: boolean;
+  cloudSyncing: boolean;
+  cloudBusyLogin: boolean;
+  cloudLastSyncAt: string | null;
+  signInCloud: () => Promise<void>;
+  signOutCloud: () => Promise<void>;
+  syncCloudNow: () => Promise<void>;
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
@@ -60,11 +83,35 @@ const LOADING_STORE: StoreContextValue = {
   clearAll: noop,
   syncPublicData: async () => ({ message: '', updated: 0, failed: [], fromCache: true }),
   syncIpoData: async () => ({ ok: false, message: '' }),
+  cloudUser: null,
+  cloudChecked: false,
+  cloudSyncing: false,
+  cloudBusyLogin: false,
+  cloudLastSyncAt: null,
+  signInCloud: noop,
+  signOutCloud: noop,
+  syncCloudNow: noop,
 };
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [db, setDb] = useState<LocalDatabaseState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  /* ------------------------------ 云端账号/同步状态 ------------------------------ */
+  const [cloudUser, setCloudUser] = useState<CloudUser | null>(null);
+  const [cloudChecked, setCloudChecked] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudBusyLogin, setCloudBusyLogin] = useState(false);
+  const [cloudLastSyncAt, setCloudLastSyncAt] = useState<string | null>(
+    () => readSyncMeta().lastSyncedAt ?? null,
+  );
+  const cloudUserRef = useRef<CloudUser | null>(null);
+  const pushTimerRef = useRef<number | null>(null);
+  const pushingRef = useRef(false);
+  const pendingPushRef = useRef(false);
+  const reconcilingRef = useRef(false);
+  const flushRef = useRef<() => void>(() => {});
+  const scheduleCloudPushRef = useRef<() => void>(() => {});
 
   const reload = useCallback(async () => {
     // 每次加载/刷新时先按本地净值历史补算 7/14 日收益与万收
@@ -83,6 +130,193 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     window.setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 3200);
   }, []);
 
+  const applyCloudUser = useCallback((u: CloudUser | null) => {
+    cloudUserRef.current = u;
+    setCloudUser(u);
+  }, []);
+
+  /** 把本机最新状态上传到当前登录账号（自动 / 补传） */
+  const flushCloudPush = useCallback(async (): Promise<void> => {
+    const user = cloudUserRef.current;
+    if (!user) return;
+    if (pushingRef.current) {
+      pendingPushRef.current = true;
+      return;
+    }
+    pushingRef.current = true;
+    try {
+      const meta = readSyncMeta();
+      if (!meta.dirtyAt) return;
+      const sentDirty = meta.dirtyAt;
+      const local = structuredClone(await repository.load());
+      const res = await pushCloudState(local, user.name ?? null);
+      if (res.error) {
+        showToast(`云端同步失败：${res.error}`);
+        return;
+      }
+      const after = readSyncMeta();
+      const newer = after.dirtyAt && after.dirtyAt !== sentDirty ? after.dirtyAt : undefined;
+      writeSyncMeta({
+        ...after,
+        ownerId: user.id,
+        dirtyAt: newer,
+        lastSyncedAt: res.updatedAt ?? after.lastSyncedAt,
+      });
+      setCloudLastSyncAt(res.updatedAt ?? new Date().toISOString());
+    } finally {
+      pushingRef.current = false;
+      if (pendingPushRef.current) {
+        pendingPushRef.current = false;
+        scheduleCloudPushRef.current();
+      }
+    }
+  }, [showToast]);
+  flushRef.current = () => {
+    void flushCloudPush();
+  };
+
+  /** 延迟合并短时间内的多次改动，再上传一次 */
+  const scheduleCloudPush = useCallback(() => {
+    if (!cloudUserRef.current) return;
+    if (pushTimerRef.current) window.clearTimeout(pushTimerRef.current);
+    pushTimerRef.current = window.setTimeout(() => {
+      pushTimerRef.current = null;
+      flushRef.current();
+    }, 1200);
+  }, []);
+  scheduleCloudPushRef.current = scheduleCloudPush;
+
+  const notifyLocalChange = useCallback(() => {
+    markLocalDirty();
+    scheduleCloudPush();
+  }, [scheduleCloudPush]);
+
+  /** 登录后 / 手动同步时的对账（拉取或上传由 cloud.ts 决定） */
+  const reconcileCloud = useCallback(
+    async (
+      user: CloudUser,
+      opts: { manual?: boolean; silent?: boolean } = {},
+    ): Promise<'pull' | 'push' | 'none'> => {
+      if (reconcilingRef.current) return 'none';
+      reconcilingRef.current = true;
+      setCloudSyncing(true);
+      try {
+        const local = structuredClone(await repository.load());
+        const outcome = await reconcileCloudState(local, user, { manual: opts.manual });
+        if (outcome.action === 'pull' && outcome.state) {
+          await repository.replaceState(outcome.state);
+          await reload();
+        }
+        const meta = readSyncMeta();
+        setCloudLastSyncAt(meta.lastSyncedAt ?? null);
+        const isProblem =
+          outcome.action === 'none' &&
+          (outcome.message.includes('失败') || outcome.message.includes('无法识别') || outcome.message.includes('未自动上传'));
+        if (outcome.message && (!opts.silent || isProblem)) showToast(outcome.message);
+        return outcome.action;
+      } finally {
+        setCloudSyncing(false);
+        reconcilingRef.current = false;
+      }
+    },
+    [reload, showToast],
+  );
+
+  /* 启动：先处理登录回调（须在任何守卫之前），再恢复会话并首次对账 */
+  useEffect(() => {
+    let cancelled = false;
+    let unsub: (() => void) | null = null;
+    void (async () => {
+      try {
+        const cb = await handleCloudAuthCallback();
+        if (cancelled) return;
+        if (cb.error) showToast(cb.error);
+        let session = cb.session;
+        if (!session) session = await getCloudSession();
+        if (cancelled) return;
+        applyCloudUser(session?.user ?? null);
+        setCloudChecked(true);
+        if (session?.user) {
+          await reconcileCloud(session.user, { silent: !cb.session });
+        }
+        if (cancelled) return;
+        unsub = cloud.auth.onAuthStateChange((event, s) => {
+          if (event === 'SIGNED_OUT') {
+            applyCloudUser(null);
+          } else if (s?.user) {
+            const prev = cloudUserRef.current;
+            applyCloudUser(s.user);
+            if (prev?.id !== s.user.id) void reconcileCloud(s.user, { silent: true });
+          }
+        });
+        if (cancelled) unsub();
+      } catch (e) {
+        if (cancelled) return;
+        setCloudChecked(true);
+        showToast(`云端账号检查失败：${e instanceof Error ? e.message : '请检查网络'}`);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+  }, [applyCloudUser, reconcileCloud, showToast]);
+
+  /* 打开 App 后自动同步云端净值（云端每日定时抓取官网公开净值 → 静态 JSON；距上次检查超过间隔才拉取） */
+  const autoNavSyncedRef = useRef(false);
+  useEffect(() => {
+    if (!db || !cloudChecked || cloudSyncing || autoNavSyncedRef.current) return;
+    autoNavSyncedRef.current = true;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (!shouldAutoSyncNav()) return;
+    void (async () => {
+      const res = await syncNavFromBackend(repository);
+      if (res.ok && res.updated > 0) {
+        notifyLocalChange();
+        await reload();
+        showToast(res.message);
+      }
+    })();
+  }, [db, cloudChecked, cloudSyncing, notifyLocalChange, reload, showToast]);
+
+  const signInCloud = useCallback(async () => {
+    setCloudBusyLogin(true);
+    try {
+      await startWorkBuddySignIn();
+    } catch (e) {
+      setCloudBusyLogin(false);
+      showToast(e instanceof Error ? e.message : '登录失败，请重试');
+    }
+  }, [showToast]);
+
+  const handleSignOutCloud = useCallback(async () => {
+    if (pushTimerRef.current) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    try {
+      await cloudSignOut();
+    } catch {
+      // 断网也能退出：本地会话已由 SDK 清理
+    }
+    applyCloudUser(null);
+    setCloudLastSyncAt(readSyncMeta().lastSyncedAt ?? null);
+    showToast('已退出登录；本机数据仍保留');
+  }, [applyCloudUser, showToast]);
+
+  const syncCloudNow = useCallback(async () => {
+    const user = cloudUserRef.current;
+    if (!user) {
+      showToast('请先使用 WorkBuddy 账号登录');
+      return;
+    }
+    if (pushTimerRef.current) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    await reconcileCloud(user, { manual: true });
+  }, [reconcileCloud, showToast]);
+
   const value: StoreContextValue | null = db
     ? {
         db,
@@ -90,6 +324,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         storageMode: repository.storageMode,
         toast,
         showToast,
+        cloudUser,
+        cloudChecked,
+        cloudSyncing,
+        cloudBusyLogin,
+        cloudLastSyncAt,
+        signInCloud,
+        signOutCloud: handleSignOutCloud,
+        syncCloudNow,
         async addHolding(holding, product) {
           await repository.addHolding(holding);
           if (product) {
@@ -110,6 +352,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               ]);
             }
           }
+          notifyLocalChange();
           await reload();
           const missingRates =
             product !== undefined &&
@@ -124,16 +367,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         },
         async updateHolding(holding) {
           await repository.updateHolding(holding);
+          notifyLocalChange();
           await reload();
           showToast('持仓已更新');
         },
         async deleteHolding(id) {
           await repository.deleteHolding(id);
+          notifyLocalChange();
           await reload();
           showToast('已删除该持仓');
         },
         async upsertProduct(product) {
           await repository.upsertProduct(product);
+          notifyLocalChange();
           await reload();
         },
         async updateProductNav(productId, navLatest, extra) {
@@ -207,15 +453,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               ),
             });
           }
+          notifyLocalChange();
           await reload();
           showToast('净值已更新，7/14 日收益与持仓已重算');
         },
         async toggleWatchlist(productId) {
           await repository.toggleWatchlist(productId);
+          notifyLocalChange();
           await reload();
         },
         async updateSettings(patch) {
           await repository.updateSettings(patch);
+          notifyLocalChange();
           await reload();
         },
         async exportJSON() {
@@ -226,24 +475,38 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         },
         async importJSON(json) {
           await repository.importJSON(json);
+          notifyLocalChange();
           await reload();
           showToast('本地数据已导入');
         },
         async clearAll() {
           await repository.clearAll();
+          notifyLocalChange();
           await reload();
           showToast('已清空并恢复示例数据');
         },
         async syncPublicData() {
+          // 先拉取云端定时抓取的最新官网净值（约 9500+ 只公开产品），再执行本地数据源刷新
+          const backend = await syncNavFromBackend(repository);
           const report = await refreshPublicData(repository);
+          if (backend.updated > 0 || backend.ok) notifyLocalChange();
           await reload();
-          showToast(report.message);
-          return report;
+          const base = report.message;
+          const message = backend.ok
+            ? backend.updated > 0
+              ? `${backend.message}；${base}`
+              : backend.latestDate
+                ? `${backend.message}；${base}`
+                : base
+            : `${backend.message}；${base}`;
+          showToast(message);
+          return { ...report, message };
         },
         async syncIpoData() {
           const result = await refreshIpoFromOfficial(db.settings.fetch);
           if (result.ok && result.snapshot) {
             await repository.saveIpoSnapshot(result.snapshot);
+            notifyLocalChange();
             await reload();
           }
           showToast(result.message);

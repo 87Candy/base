@@ -1,0 +1,365 @@
+#!/usr/bin/env node
+/**
+ * 云端定时抓取：中国银行官网「代销理财产品净值」全量列表（每日自动运行）
+ *
+ * - 抓取 200 页公开净值列表（约 9500+ 只理财/代销产品），全部为官网公开披露信息；
+ * - 与历史净值库（nav-store/history）合并，滚动保留最近 HISTORY_KEEP_DAYS 天，
+ *   据此计算每只产品的 7 日 / 14 日区间收益（与 App 内 calcPeriodYield 口径一致）；
+ * - 输出静态 JSON 到 public/data/nav/（随 GitHub Pages 发布，供 App 跨域读取）：
+ *     index.json             抓取元信息（时间、来源、数量、分片列表）
+ *     latest/<前两位>.json   该分片内每只产品的最新净值、日期、累计净值、万份收益、日增长率、7/14 日收益
+ * - 只依赖 Node 18+ 内置 fetch，无第三方依赖；不访问任何账户/隐私数据，不绕过验证码。
+ */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+const ORIGIN = 'https://www.bankofchina.com';
+const LIST_PATH = '/sourcedb/srfd6_2024/';
+const SOURCE_URL = `${ORIGIN}${LIST_PATH}`;
+const SOURCE_NAME = '中国银行官网 · 代销理财产品净值列表（公开披露）';
+
+const UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+
+const CONCURRENCY = 6;
+const RETRIES = 3;
+const FETCH_TIMEOUT_MS = 25000;
+const PAGE_HARD_LIMIT = 400;
+const HISTORY_KEEP_DAYS = 50;
+const MAX_POINTS_PER_CODE = 60;
+
+const ROOT = process.cwd();
+const STORE_DIR = path.resolve(ROOT, process.env.NAV_STORE_DIR || 'nav-store');
+const PUBLIC_DIR = path.resolve(ROOT, process.env.NAV_PUBLIC_DIR || 'public/data/nav');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function decodeEntities(input) {
+  return input
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&emsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"');
+}
+
+function stripTags(html) {
+  return decodeEntities(html.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function parseNumber(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s || s === '-' || s === '--') return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** 与前端 navBackend.ts 的 codePrefix 保持一致：取产品代码前两位大写字母数字 */
+export function codePrefix(code) {
+  const norm = String(code ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return (norm + '__').slice(0, 2);
+}
+
+/** 北京时间（UTC+8）的日期 YYYY-MM-DD */
+function cstTodayISO(now = new Date()) {
+  return new Date(now.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function addDaysISO(iso, days) {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+
+const round2 = (n) => Math.round(n * 100) / 100;
+const round4 = (n) => Math.round(n * 10000) / 10000;
+
+async function fetchText(url) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
+          Referer: SOURCE_URL,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.text();
+    } catch (error) {
+      lastError = error;
+      if (attempt < RETRIES) await sleep(800 * (attempt + 1));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError ?? new Error('fetch failed');
+}
+
+/** 解析列表页表格行 → 产品净值记录 */
+export function parseBocRows(html) {
+  const rows = [];
+  const trs = html.match(/<tr[^>]*>[\s\S]*?<\/tr>/g) ?? [];
+  for (const tr of trs) {
+    const tds = [...tr.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => stripTags(m[1]));
+    if (tds.length < 8) continue;
+    const code = tds[0];
+    if (!/^[A-Za-z0-9]+$/.test(code)) continue;
+    const nav = parseNumber(tds[2]);
+    const dateMatch = tds[7].match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/);
+    if (!(nav !== null && nav > 0) || !dateMatch) continue;
+    const date = `${dateMatch[1]}-${dateMatch[2].padStart(2, '0')}-${dateMatch[3].padStart(2, '0')}`;
+    const wan = parseNumber(tds[4]);
+    rows.push({
+      code,
+      name: tds[1] && tds[1] !== '-' ? tds[1] : '',
+      nav,
+      accNav: parseNumber(tds[3]),
+      // 每万份收益仅现金管理类产品有值，0 视为无数据
+      wan: wan !== null && wan > 0 ? wan : null,
+      // 「七日年收益率、净值增长率」列口径不统一，仅作参考不参与计算
+      chg: parseNumber(tds[6]),
+      date,
+    });
+  }
+  return rows;
+}
+
+async function fetchAllPages() {
+  const firstHtml = await fetchText(SOURCE_URL);
+  const countMatch = firstHtml.match(/createPageHTML\(\s*(\d+)\s*,/);
+  const parsedCount = countMatch ? Number(countMatch[1]) : 200;
+  const pageCount = Math.max(1, Math.min(PAGE_HARD_LIMIT, Number.isFinite(parsedCount) ? parsedCount : 200));
+
+  const pages = new Map([[0, firstHtml]]);
+  const failed = [];
+  let cursor = 1;
+  const worker = async () => {
+    for (;;) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= pageCount) return;
+      const url = index === 0 ? SOURCE_URL : `${SOURCE_URL}index_${index}.html`;
+      try {
+        pages.set(index, await fetchText(url));
+      } catch (error) {
+        failed.push({ index, message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, Math.max(1, pageCount - 1)) }, worker));
+
+  const rows = [];
+  for (let i = 0; i < pageCount; i += 1) {
+    const html = pages.get(i);
+    if (!html) continue;
+    rows.push(...parseBocRows(html));
+  }
+  return { rows, pageCount, pagesOk: pages.size, failed };
+}
+
+function dedupeRows(rows) {
+  // 同一代码重复出现时保留截止日期更新的一条
+  const byCode = new Map();
+  for (const row of rows) {
+    const prev = byCode.get(row.code);
+    if (!prev || row.date > prev.date) byCode.set(row.code, row);
+  }
+  return byCode;
+}
+
+async function readJson(filePath, fallback) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeJson(filePath, data) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, JSON.stringify(data), 'utf8');
+}
+
+async function loadHistoryStore() {
+  const dir = path.join(STORE_DIR, 'history');
+  const store = new Map();
+  let files = [];
+  try {
+    files = await fs.readdir(dir);
+  } catch {
+    return store;
+  }
+  for (const file of files) {
+    if (!file.endsWith('.json')) continue;
+    const prefix = file.slice(0, -5);
+    const data = await readJson(path.join(dir, file), {});
+    if (data && typeof data === 'object') store.set(prefix, data);
+  }
+  return store;
+}
+
+function computePeriodYield(points, days) {
+  if (points.length < 2) return null;
+  const last = points[points.length - 1];
+  const targetDate = addDaysISO(last[0], -days);
+  let base = null;
+  for (const point of points) {
+    if (point[0] <= targetDate) base = point;
+    else break;
+  }
+  if (!base || base === last || !(base[1] > 0)) return null;
+  return round2(((last[1] - base[1]) / base[1]) * 100);
+}
+
+function estimateWan(points) {
+  if (points.length < 2) return null;
+  const last = points[points.length - 1];
+  const prev = points[points.length - 2];
+  if (!(prev[1] > 0)) return null;
+  return round4(((last[1] - prev[1]) / prev[1]) * 10000);
+}
+
+async function main() {
+  const startedAt = new Date();
+  const today = cstTodayISO(startedAt);
+  console.log(`[fetch-nav] 开始抓取 ${SOURCE_URL}（基准日 ${today}）`);
+
+  const crawl = await fetchAllPages();
+  console.log(
+    `[fetch-nav] 页面 ${crawl.pagesOk}/${crawl.pageCount} 成功` +
+      (crawl.failed.length ? `，失败 ${crawl.failed.length} 页：${crawl.failed.slice(0, 5).map((f) => f.index).join(',')}` : '') +
+      `，原始行 ${crawl.rows.length}`,
+  );
+  if (crawl.pagesOk < Math.ceil(crawl.pageCount * 0.5)) {
+    throw new Error(`抓取失败：成功页面不足一半（${crawl.pagesOk}/${crawl.pageCount}）`);
+  }
+
+  const byCode = dedupeRows(crawl.rows);
+  console.log(`[fetch-nav] 去重后产品 ${byCode.size} 只`);
+
+  // 合并历史净值（只保留最近 HISTORY_KEEP_DAYS 天、最多 MAX_POINTS_PER_CODE 个点）
+  const cutoff = addDaysISO(today, -HISTORY_KEEP_DAYS);
+  const store = await loadHistoryStore();
+  const storeOut = new Map(); // prefix -> { code: [[date, nav], ...] }
+  const published = new Map(); // prefix -> { code: [name, nav, date, accNav, wan, chg, y7, y14] }
+  const maxDateByPrefix = new Map();
+  let updatedPoints = 0;
+
+  const getStorePrefix = (prefix) => storeOut.get(prefix) ?? store.get(prefix) ?? {};
+  const ensureOut = (prefix) => {
+    let obj = storeOut.get(prefix);
+    if (!obj) {
+      obj = { ...getStorePrefix(prefix) };
+      storeOut.set(prefix, obj);
+    }
+    return obj;
+  };
+
+  for (const [code, row] of byCode) {
+    const prefix = codePrefix(code);
+    const historyObj = ensureOut(prefix);
+    const prevPoints = Array.isArray(historyObj[code]) ? historyObj[code] : [];
+    const map = new Map();
+    for (const point of prevPoints) {
+      if (Array.isArray(point) && typeof point[0] === 'string' && Number.isFinite(point[1]) && point[1] > 0) {
+        if (point[0] >= cutoff) map.set(point[0], point[1]);
+      }
+    }
+    if (map.get(row.date) !== row.nav) updatedPoints += 1;
+    map.set(row.date, row.nav);
+    const points = [...map.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-MAX_POINTS_PER_CODE);
+    historyObj[code] = points;
+
+    const y7 = computePeriodYield(points, 7);
+    const y14 = computePeriodYield(points, 14);
+    let items = published.get(prefix);
+    if (!items) {
+      items = {};
+      published.set(prefix, items);
+    }
+    items[code] = [row.name, row.nav, row.date, row.accNav, row.wan, row.chg, y7, y14];
+    if (!maxDateByPrefix.has(prefix) || row.date > maxDateByPrefix.get(prefix)) maxDateByPrefix.set(prefix, row.date);
+  }
+
+  // 本次未抓到（例如个别页面失败）但历史库里有记录的产品：保留最后一次已知净值
+  for (const [prefix, historyObj] of storeOut) {
+    let items = published.get(prefix);
+    if (!items) {
+      items = {};
+      published.set(prefix, items);
+    }
+    for (const [code, points] of Object.entries(historyObj)) {
+      if (items[code] || !Array.isArray(points) || points.length === 0) continue;
+      const last = points[points.length - 1];
+      items[code] = ['', last[1], last[0], null, null, null, computePeriodYield(points, 7), computePeriodYield(points, 14)];
+      if (!maxDateByPrefix.has(prefix) || last[0] > maxDateByPrefix.get(prefix)) {
+        maxDateByPrefix.set(prefix, last[0]);
+      }
+    }
+  }
+
+  const updatedAt = new Date().toISOString();
+  const prefixes = [...published.keys()].sort();
+
+  // 写历史净值库（供下次合并；只保留最近 50 天，体积可控）
+  for (const prefix of [...storeOut.keys()].sort()) {
+    const historyObj = storeOut.get(prefix);
+    const sorted = {};
+    for (const code of Object.keys(historyObj).sort()) sorted[code] = historyObj[code];
+    await writeJson(path.join(STORE_DIR, 'history', `${prefix}.json`), sorted);
+  }
+
+  // 写对外发布的静态 JSON
+  for (const prefix of prefixes) {
+    const items = published.get(prefix);
+    const sortedItems = {};
+    for (const code of Object.keys(items).sort()) sortedItems[code] = items[code];
+    await writeJson(path.join(PUBLIC_DIR, 'latest', `${prefix}.json`), {
+      updatedAt,
+      prefix,
+      latestDate: maxDateByPrefix.get(prefix) ?? null,
+      items: sortedItems,
+    });
+  }
+
+  let latestDate = null;
+  for (const d of maxDateByPrefix.values()) if (!latestDate || d > latestDate) latestDate = d;
+
+  const index = {
+    updatedAt,
+    source: SOURCE_NAME,
+    sourceUrl: SOURCE_URL,
+    pageCount: crawl.pageCount,
+    pagesOk: crawl.pagesOk,
+    pagesFailed: crawl.failed.length,
+    count: byCode.size,
+    historyDays: HISTORY_KEEP_DAYS,
+    latestDate,
+    prefixes,
+  };
+  await writeJson(path.join(PUBLIC_DIR, 'index.json'), index);
+  await writeJson(path.join(STORE_DIR, 'meta.json'), {
+    ...index,
+    updatedPoints,
+    durationMs: Date.now() - startedAt.getTime(),
+  });
+
+  console.log(
+    `[fetch-nav] 完成：${byCode.size} 只产品 / ${prefixes.length} 个分片，最新净值日 ${latestDate}，` +
+      `新增或更新净值点 ${updatedPoints}，耗时 ${((Date.now() - startedAt.getTime()) / 1000).toFixed(1)}s`,
+  );
+}
+
+main().catch((error) => {
+  console.error('[fetch-nav] 失败：', error instanceof Error ? error.stack || error.message : error);
+  process.exitCode = 1;
+});
