@@ -24,6 +24,8 @@ interface StoreContextValue {
       tenThousandYield?: number | null;
       yield7d?: number | null;
       yield14d?: number | null;
+      /** 该净值对应的日期（YYYY-MM-DD），缺省为今天；用于按真实净值日累积历史 */
+      navDate?: string;
     },
   ) => Promise<void>;
   toggleWatchlist: (productId: string) => Promise<void>;
@@ -111,12 +113,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           await reload();
           const missingRates =
             product !== undefined &&
-            product.yield7d === null &&
-            product.yield14d === null &&
-            product.tenThousandYield === null;
+            (product.yield7d === null ||
+              product.yield14d === null ||
+              product.tenThousandYield === null);
           showToast(
             missingRates
-              ? '已保存；7日/14日/万收暂无数据，点进详情可手动填写'
+              ? '已保存；7日/14日收益和万收暂无数据：可点进详情手动补录，或等净值累计满 7/14 天自动算出'
               : '已保存到本机持仓',
           );
         },
@@ -138,8 +140,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           const state = await repository.load();
           const product = state.products.find((p) => p.id === productId);
           if (!product) return;
-          const date = todayISO();
+          const today = todayISO();
           const history = state.navHistory.filter((n) => n.productId === productId);
+          const requestedDate = (extra?.navDate ?? '').trim();
+          const date = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate) ? requestedDate : today;
+          if (date > today) {
+            showToast('净值日期不能晚于今天');
+            return;
+          }
+          const latestHistoryDate = history.reduce((max, n) => (n.date > max ? n.date : max), '');
+          if (latestHistoryDate && date < latestHistoryDate) {
+            showToast(`净值日期不能早于已有最新净值日 ${latestHistoryDate}`);
+            return;
+          }
           // 同一天重复修正时覆盖当天那一条，而不是堆叠重复日期
           const draftHistory: NavHistory[] = [
             ...history.filter((n) => n.date !== date),
