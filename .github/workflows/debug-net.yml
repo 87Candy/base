@@ -12,19 +12,38 @@ jobs:
     steps:
       - name: probe
         run: |
-          echo "--- sanity baidu"
-          curl -s -m 15 -o /dev/null -w "baidu=%{http_code} ip=%{remote_ip} t=%{time_total}\n" https://www.baidu.com || true
-          echo "--- direct boc"
-          curl -s -m 25 -o /tmp/boc.html -w "boc=%{http_code} size=%{size_download} ip=%{remote_ip} t=%{time_total}\n" -A "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15" https://www.bankofchina.com/sourcedb/srfd6_2024/ || echo "curl exit $?"
-          curl -sv -m 15 https://www.bankofchina.com/sourcedb/srfd6_2024/ -o /dev/null 2>&1 | tail -8 || true
-          echo "--- boc.cn"
-          curl -s -m 25 -o /tmp/boc2.html -w "boc.cn=%{http_code} size=%{size_download} ip=%{remote_ip} t=%{time_total}\n" -A "Mozilla/5.0" https://www.boc.cn/sourcedb/srfd6_2024/ || true
-          echo "--- jina"
-          curl -s -m 45 -o /tmp/jina.txt -w "jina=%{http_code} size=%{size_download} t=%{time_total}\n" "https://r.jina.ai/https://www.bankofchina.com/sourcedb/srfd6_2024/" || true
-          head -c 300 /tmp/jina.txt 2>/dev/null || true; echo
-          echo "--- allorigins"
-          curl -s -m 45 -o /tmp/ao.txt -w "ao=%{http_code} size=%{size_download} t=%{time_total}\n" "https://api.allorigins.win/raw?url=https%3A%2F%2Fwww.bankofchina.com%2Fsourcedb%2Fsrfd6_2024%2F" || true
-          head -c 200 /tmp/ao.txt 2>/dev/null || true; echo
-          echo "--- codetabs"
-          curl -s -m 45 -o /tmp/ct.txt -w "ct=%{http_code} size=%{size_download} t=%{time_total}\n" "https://api.codetabs.com/v1/proxy?quest=https://www.bankofchina.com/sourcedb/srfd6_2024/" || true
-          head -c 200 /tmp/ct.txt 2>/dev/null || true; echo
+          echo "--- cert"
+          echo | openssl s_client -connect www.bankofchina.com:443 -servername www.bankofchina.com 2>/dev/null | grep -E "subject=|issuer=|Verify return code" | head -8 || true
+          echo "--- node version"
+          node -v
+          cat > /tmp/probe.mjs <<'EOF'
+const URL_ = 'https://www.bankofchina.com/sourcedb/srfd6_2024/';
+const dump = (tag, err) => {
+  console.log(tag, err?.name, err?.message);
+  let c = err?.cause;
+  let d = 0;
+  while (c && d < 4) { console.log('   cause', c.code || c.name, c.message, c.errno || '', c.syscall || ''); c = c.cause; d++; }
+};
+// 1) plain fetch
+try {
+  const res = await fetch(URL_, { headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15' } });
+  console.log('fetch1', res.status, (await res.text()).length);
+} catch (e) { dump('fetch1 fail', e); }
+// 2) minimal headers + ipv4first
+import dns from 'node:dns';
+dns.setDefaultResultOrder('ipv4first');
+try {
+  const res = await fetch(URL_, { headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15', Accept: 'text/html', 'Accept-Language': 'zh-CN,zh;q=0.9' } });
+  console.log('fetch2', res.status, (await res.text()).length);
+} catch (e) { dump('fetch2 fail', e); }
+// 3) https.get
+import https from 'node:https';
+await new Promise((resolve) => {
+  const req = https.get(URL_, { headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15' }, timeout: 20000 }, (res) => {
+    let n = 0; res.on('data', (c) => (n += c.length)); res.on('end', () => { console.log('https.get', res.statusCode, n); resolve(); });
+  });
+  req.on('timeout', () => { console.log('https.get timeout'); req.destroy(); resolve(); });
+  req.on('error', (e) => { console.log('https.get err', e.code, e.message); resolve(); });
+});
+EOF
+          node /tmp/probe.mjs 2>&1 | tail -30 || true
