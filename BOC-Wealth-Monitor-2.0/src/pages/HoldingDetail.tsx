@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ArrowLeft, Trash2 } from 'lucide-react';
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { useStore } from '../services/store';
-import { fmtMoney, fmtNav, fmtPercent, fmtYield, shortDate } from '../lib/format';
+import { daysBetween, fmtMoney, fmtNav, fmtPercent, fmtYield, shortDate, todayISO } from '../lib/format';
 import { trendClass } from '../lib/calc';
 import { isTempCode, productMeta, visibleChannel } from '../lib/productDisplay';
 
@@ -20,6 +20,8 @@ export function HoldingDetail({
     .filter((n) => n.productId === productId)
     .sort((a, b) => a.date.localeCompare(b.date));
   const [navInput, setNavInput] = useState(product ? String(product.navLatest) : '');
+  // 净值日期：默认沿用当前最新净值日，可改成银行 App 里实际的净值日期（便于按日累积历史、自动算 7/14 日收益）
+  const [navDateInput, setNavDateInput] = useState(product?.navDate ?? todayISO());
   const [yieldInput, setYieldInput] = useState(
     product?.tenThousandYield !== null && product?.tenThousandYield !== undefined
       ? String(product.tenThousandYield)
@@ -36,6 +38,20 @@ export function HoldingDetail({
   if (!product) return null;
 
   const meta = productMeta(product);
+  const firstNav = history[0];
+  const lastNav = history[history.length - 1];
+  const historySpanDays =
+    firstNav && lastNav ? Math.max(0, daysBetween(firstNav.date, lastNav.date)) : 0;
+  const historyHint =
+    history.length <= 1
+      ? `当前只有 ${history.length} 个净值点（${firstNav?.date ?? product.navDate}）。按实际净值日期逐日更新净值后，满 7 天自动算出 7 日收益、满 14 天自动算出 14 日收益；也可以先按银行 App 页面手动填写。`
+      : `已累积 ${history.length} 个净值点（${firstNav!.date} ~ ${lastNav!.date}，跨度 ${historySpanDays} 天）。` +
+        (product.yield7d === null
+          ? `7 日收益还差 ${Math.max(1, 7 - historySpanDays)} 天净值才够自动计算；`
+          : '7 日收益已自动计算；') +
+        (product.yield14d === null
+          ? `14 日收益还差 ${Math.max(1, 14 - historySpanDays)} 天净值才够自动计算。`
+          : '14 日收益已自动计算。');
 
   const parseOptional = (raw: string): number | null => {
     const t = raw.trim();
@@ -54,6 +70,7 @@ export function HoldingDetail({
       tenThousandYield: parseOptional(yieldInput),
       yield7d: parseOptional(yield7Input),
       yield14d: parseOptional(yield14Input),
+      navDate: navDateInput || todayISO(),
     });
   };
 
@@ -219,9 +236,7 @@ export function HoldingDetail({
         {/* 手动修正净值 */}
         <div className="mt-3 rounded-[12px] bg-white p-3.5 shadow-card">
           <div className="text-[13px] font-semibold text-ink">手动补录净值 / 收益率</div>
-          <div className="mt-1 text-[11px] leading-[16px] text-muted">
-            新录入产品只有 1 个净值点时算不出 7/14 日收益（需至少 7/14 天前的净值）；截图里没有收益率时，可在这里手动填写，保存后卡片立即显示。
-          </div>
+          <div className="mt-1 text-[11px] leading-[16px] text-muted">{historyHint}</div>
           <div className="mt-2.5 grid grid-cols-2 gap-2">
             <input
               value={navInput}
@@ -231,11 +246,13 @@ export function HoldingDetail({
               className="h-[36px] rounded-[8px] border border-[#E7E9EE] bg-[#FAFBFC] px-2.5 text-[13px] outline-none focus:border-brand"
             />
             <input
-              value={yieldInput}
-              onChange={(e) => setYieldInput(e.target.value)}
-              inputMode="decimal"
-              placeholder="万份收益（留空自动估算）"
-              className="h-[36px] rounded-[8px] border border-[#E7E9EE] bg-[#FAFBFC] px-2.5 text-[13px] outline-none focus:border-brand"
+              value={navDateInput}
+              onChange={(e) => setNavDateInput(e.target.value)}
+              type="date"
+              max={todayISO()}
+              aria-label="净值日期"
+              title="净值日期：按银行 App 显示的实际净值日期填写"
+              className="h-[36px] rounded-[8px] border border-[#E7E9EE] bg-[#FAFBFC] px-2.5 text-[13px] text-ink outline-none focus:border-brand"
             />
             <input
               value={yield7Input}
@@ -250,6 +267,13 @@ export function HoldingDetail({
               inputMode="decimal"
               placeholder={`14日收益% 留空自动（现 ${fmtPercent(product.yield14d)}）`}
               className="h-[36px] rounded-[8px] border border-[#E7E9EE] bg-[#FAFBFC] px-2.5 text-[12px] outline-none focus:border-brand"
+            />
+            <input
+              value={yieldInput}
+              onChange={(e) => setYieldInput(e.target.value)}
+              inputMode="decimal"
+              placeholder="万份收益（留空自动估算）"
+              className="h-[36px] w-full rounded-[8px] border border-[#E7E9EE] bg-[#FAFBFC] px-2.5 text-[12px] outline-none focus:border-brand"
             />
           </div>
           <button
