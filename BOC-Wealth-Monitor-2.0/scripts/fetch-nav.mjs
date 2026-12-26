@@ -8,7 +8,9 @@
  * - 输出静态 JSON 到 public/data/nav/（随 GitHub Pages 发布，供 App 跨域读取）：
  *     index.json             抓取元信息（时间、来源、数量、分片列表）
  *     latest/<前两位>.json   该分片内每只产品的最新净值、日期、累计净值、万份收益、日增长率、7/14 日收益
- * - 只依赖 Node 18+ 内置 fetch，无第三方依赖；不访问任何账户/隐私数据，不绕过验证码。
+ * - 内容未变的文件不重写（分片沿用旧 updatedAt），避免每次运行提交未变数据；
+ * - 网络请求用 node:http/https 并强制 IPv4（Runner 上 undici fetch 会因 IPv6 超时）；
+ * - 只依赖 Node 内置模块，无第三方依赖；不访问任何账户/隐私数据，不绕过验证码。
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
