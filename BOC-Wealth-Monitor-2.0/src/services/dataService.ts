@@ -68,12 +68,22 @@ export async function refreshPublicData(repo: LocalRepository): Promise<RefreshR
 
   await repo.updateSettings({ lastRefreshAt: new Date().toISOString() });
 
+  // 提示仍缺 7/14 日收益的产品（多为新录入、净值历史不足 7/14 天）
+  const latest = await repo.load();
+  const insufficient = latest.products.filter(
+    (p) => p.yield7d === null || p.yield14d === null,
+  ).length;
+  const suffix =
+    insufficient > 0
+      ? `；${insufficient} 只产品净值点不满 7/14 天（或未填写），暂无 7/14 日收益，可在产品详情手动补录`
+      : '';
+
   const message =
     failed.length > 0
-      ? `数据源暂不可用（${failed.length} 个），已自动使用本地缓存/mock`
+      ? `数据源暂不可用（${failed.length} 个），已自动使用本地缓存/mock${suffix}`
       : fromCache
-        ? '已刷新本地数据：7/14 日收益与万收已按最新净值历史重算（公开数据源未启用）'
-        : `已更新 ${updated} 条公开产品数据并重算收益率`;
+        ? `已刷新本地数据：7/14 日收益与万收已按最新净值历史重算（公开数据源未启用）${suffix}`
+        : `已更新 ${updated} 条公开产品数据并重算收益率${suffix}`;
 
   return { message, updated, failed, fromCache };
 }
