@@ -290,14 +290,17 @@ export function AddHoldingSheet({
             label="7日收益 %（可选）"
             value={yield7d}
             onChange={setYield7d}
-            placeholder={selected?.yield7d !== null && selected?.yield7d !== undefined ? String(selected.yield7d) : '留空按历史自动算'}
+            placeholder={selected?.yield7d !== null && selected?.yield7d !== undefined ? String(selected.yield7d) : '留空待自动（满7天）'}
           />
           <Field
             label="14日收益 %（可选）"
             value={yield14d}
             onChange={setYield14d}
-            placeholder={selected?.yield14d !== null && selected?.yield14d !== undefined ? String(selected.yield14d) : '留空按历史自动算'}
+            placeholder={selected?.yield14d !== null && selected?.yield14d !== undefined ? String(selected.yield14d) : '留空待自动（满14天）'}
           />
+          <p className="col-span-2 -mt-0.5 text-[10px] leading-[15px] text-muted">
+            新产品只有 1 个净值点时无法自动算 7/14 日收益；填了会立即显示，留空则等按日更新净值满 7/14 天后自动计算，之后每次打开都会重算「持仓年化」。
+          </p>
           <label className="block">
             <span className="mb-1 block text-[11px] text-muted">状态</span>
             <select
