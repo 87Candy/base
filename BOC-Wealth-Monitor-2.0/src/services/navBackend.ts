@@ -16,12 +16,15 @@ const META_KEY = 'net-value-watch:nav-backend';
 const AUTO_INTERVAL_MS = 60 * 60 * 1000;
 const RETRY_INTERVAL_MS = 15 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 15000;
+/** 前端构建版本：每次修正发布时更新，让已打开过的设备在下次打开时强制同步一次（不必等 1 小时间隔） */
+const APP_VERSION = '2026-12-27.2';
 
 interface BackendMeta {
   checkedAt?: number;
   lastAttemptOk?: boolean;
   okAt?: number;
   latestDate?: string | null;
+  appVersion?: string;
 }
 
 function readMeta(): BackendMeta {
@@ -41,10 +44,11 @@ function writeMeta(meta: BackendMeta): void {
   }
 }
 
-/** 距上次检查超过间隔才自动同步（成功 1 小时、失败 15 分钟） */
+/** 距上次检查超过间隔才自动同步（成功 1 小时、失败 15 分钟）；App 版本更新后首次打开强制同步一次 */
 export function shouldAutoSyncNav(now = Date.now()): boolean {
   const meta = readMeta();
   if (!meta.checkedAt) return true;
+  if (meta.appVersion !== APP_VERSION) return true;
   const interval = meta.lastAttemptOk ? AUTO_INTERVAL_MS : RETRY_INTERVAL_MS;
   return now - meta.checkedAt > interval;
 }
@@ -251,7 +255,7 @@ export async function syncNavFromBackend(repo: LocalRepository): Promise<Backend
   try {
     data = await fetchBackendData(codes);
   } catch {
-    writeMeta({ ...readMeta(), checkedAt: Date.now(), lastAttemptOk: false });
+    writeMeta({ ...readMeta(), checkedAt: Date.now(), lastAttemptOk: false, appVersion: APP_VERSION });
     return {
       ok: false,
       updated: 0,
@@ -346,6 +350,7 @@ export async function syncNavFromBackend(repo: LocalRepository): Promise<Backend
     lastAttemptOk: true,
     okAt: Date.now(),
     latestDate,
+    appVersion: APP_VERSION,
   });
 
   if (updated > 0) {
