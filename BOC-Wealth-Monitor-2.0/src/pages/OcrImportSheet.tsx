@@ -115,6 +115,8 @@ export function OcrImportSheet({
     costAmount: fields?.costAmount,
     buyNav: fields?.buyNav,
     buyDate: fields?.buyDate,
+    buyDateEstimated: fields?.buyDateEstimated,
+    buyNavEstimated: fields?.buyNavEstimated,
     navLatest: fields?.navLatest,
     navDate: fields?.navDate,
     yield7d: fields?.yield7d ?? null,
@@ -256,9 +258,17 @@ export function OcrImportSheet({
                   }
                 />
                 {fields.buyNav !== undefined && (
-                  <Row label="买入净值（推算）" value={fmtNav(fields.buyNav)} />
+                  <Row
+                    label={fields.buyNavEstimated ? '买入净值（未识别收益，暂按最新净值）' : '买入净值（推算）'}
+                    value={fmtNav(fields.buyNav)}
+                  />
                 )}
-                {fields.buyDate && <Row label="买入日期" value={fields.buyDate} />}
+                {fields.buyDate && (
+                  <Row
+                    label="买入日期"
+                    value={fields.buyDateEstimated ? `${fields.buyDate}（未识别到，默认今天）` : fields.buyDate}
+                  />
+                )}
                 {fields.maturityDate && (
                   <Row label="最早可赎回日" value={fields.maturityDate} accent />
                 )}

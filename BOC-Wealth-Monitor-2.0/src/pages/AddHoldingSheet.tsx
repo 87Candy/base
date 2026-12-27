@@ -14,6 +14,8 @@ export interface HoldingPrefill {
   costAmount?: number;
   buyNav?: number;
   buyDate?: string;
+  buyDateEstimated?: boolean;
+  buyNavEstimated?: boolean;
   holdAnnualized?: number;
   navLatest?: number;
   navDate?: string;
@@ -212,6 +214,16 @@ export function AddHoldingSheet({
             {prefill.ocr
               ? '已根据截图识别结果预填（份额、买入净值、日期等由市值与收益推算），请核对后确认入库，识别结果不会自动保存。截图里有 7日/14日 收益率会自动带入，没有的话可在此手动填写；留空则等后续净值累积后自动计算。'
               : '已预填持仓信息，请核对后确认入库（识别结果不自动保存）。'}
+            {prefill.buyDateEstimated && (
+              <span className="mt-1 block font-semibold text-[#B45309]">
+                注意：截图里没识别到买入日期，已默认填今天；请按银行 App 的份额确认日修改，否则持有天数偏短会让持仓年化虚高。
+              </span>
+            )}
+            {prefill.buyNavEstimated && (
+              <span className="mt-1 block font-semibold text-[#B45309]">
+                注意：截图里没识别到持仓收益/收益率，买入净值暂按最新净值填；请按实际买入净值（或投入本金）修改，否则持仓收益率会显示 0.00%。
+              </span>
+            )}
           </div>
         )}
         <label className="block">

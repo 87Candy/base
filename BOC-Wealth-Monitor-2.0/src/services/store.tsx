@@ -364,6 +364,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               ? '已保存；7日/14日收益和万收暂无数据：可点进详情手动补录，或等净值累计满 7/14 天自动算出'
               : '已保存到本机持仓',
           );
+          // 新增的产品立刻向云端后端拉一次最新净值与每日历史（刚录入的产品不用等下次打开才更新）
+          void (async () => {
+            try {
+              const res = await syncNavFromBackend(repository);
+              if (res.ok && res.updated > 0) {
+                notifyLocalChange();
+                await reload();
+                showToast(res.message);
+              }
+            } catch {
+              // 云端暂不可用时忽略，不影响本地保存
+            }
+          })();
         },
         async updateHolding(holding) {
           await repository.updateHolding(holding);

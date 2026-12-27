@@ -13,7 +13,7 @@ export function HoldingDetail({
   productId: string;
   onClose: () => void;
 }) {
-  const { db, updateProductNav, upsertProduct, deleteHolding, showToast } = useStore();
+  const { db, updateProductNav, updateHolding, upsertProduct, deleteHolding, showToast } = useStore();
   const product = db.products.find((p) => p.id === productId);
   const holding = db.holdings.find((h) => h.productId === productId);
   const history = db.navHistory
@@ -34,6 +34,11 @@ export function HoldingDetail({
   const [codeInput, setCodeInput] = useState(
     product && !isTempCode(product.code) ? product.code : '',
   );
+  const [editOpen, setEditOpen] = useState(false);
+  const [sharesInput, setSharesInput] = useState('');
+  const [costInput, setCostInput] = useState('');
+  const [buyNavInput, setBuyNavInput] = useState('');
+  const [buyDateInput, setBuyDateInput] = useState('');
 
   if (!product) return null;
 
@@ -87,6 +92,55 @@ export function HoldingDetail({
     });
     setCodeInput(nextCode);
     showToast('产品信息已保存');
+  };
+
+  const holdingReturn =
+    holding && holding.costAmount > 0
+      ? ((holding.currentValue - holding.costAmount) / holding.costAmount) * 100
+      : null;
+
+  const openHoldingEdit = () => {
+    if (!holding) return;
+    setSharesInput(String(holding.shares));
+    setCostInput(String(holding.costAmount));
+    setBuyNavInput(String(holding.buyNav));
+    setBuyDateInput(holding.buyDate);
+    setEditOpen(true);
+  };
+
+  const saveHoldingEdit = async () => {
+    if (!holding) return;
+    const nextShares = Number(sharesInput);
+    const nextCost = Number(costInput);
+    const nextBuyNav = Number(buyNavInput);
+    if (!(nextShares > 0)) {
+      showToast('请输入有效的持有份额');
+      return;
+    }
+    if (!(nextCost > 0)) {
+      showToast('请输入有效的投入本金');
+      return;
+    }
+    if (!(nextBuyNav > 0)) {
+      showToast('请输入有效的买入净值');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(buyDateInput)) {
+      showToast('请选择买入日期');
+      return;
+    }
+    if (buyDateInput > todayISO()) {
+      showToast('买入日期不能晚于今天');
+      return;
+    }
+    await updateHolding({
+      ...holding,
+      shares: Number(nextShares.toFixed(4)),
+      costAmount: Number(nextCost.toFixed(2)),
+      buyNav: Number(nextBuyNav.toFixed(6)),
+      buyDate: buyDateInput,
+    });
+    setEditOpen(false);
   };
 
   return (
@@ -187,6 +241,7 @@ export function HoldingDetail({
           {[
             ['持有份额', holding ? holding.shares.toFixed(4) : '--'],
             ['投入本金', holding ? fmtMoney(holding.costAmount) : '--'],
+            ['持仓收益率', fmtPercent(holdingReturn)],
             ['买入净值', holding ? fmtNav(holding.buyNav) : '--'],
             ['买入日期', holding?.buyDate ?? '--'],
             ['持有天数', holding ? `${holding.holdDays} 天` : '--'],
@@ -203,6 +258,87 @@ export function HoldingDetail({
             </div>
           ))}
         </div>
+
+        {/* 编辑持仓（修正买入日期/净值/份额/本金） */}
+        {holding && (
+          <div className="mt-3 rounded-[12px] bg-white p-3.5 shadow-card">
+            <div className="flex items-center justify-between">
+              <span className="text-[13px] font-semibold text-ink">持仓信息</span>
+              {!editOpen && (
+                <button
+                  type="button"
+                  onClick={openHoldingEdit}
+                  className="text-[12px] font-semibold text-brand active:opacity-80"
+                >
+                  编辑
+                </button>
+              )}
+            </div>
+            {!editOpen ? (
+              <div className="mt-1 text-[11px] leading-[16px] text-muted">
+                买入日期、买入净值、份额或本金有误（比如截图没识别到买入日期、默认成了今天，导致持仓年化偏高）时，点右上角「编辑」修正；保存后按最新净值重算持仓收益率与年化。
+              </div>
+            ) : (
+              <>
+                <div className="mt-2.5 grid grid-cols-2 gap-2">
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] text-muted">持有份额</span>
+                    <input
+                      value={sharesInput}
+                      onChange={(e) => setSharesInput(e.target.value)}
+                      inputMode="decimal"
+                      className="h-[36px] w-full rounded-[8px] border border-[#E7E9EE] bg-[#FAFBFC] px-2.5 text-[13px] text-ink outline-none focus:border-brand"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] text-muted">投入本金（元）</span>
+                    <input
+                      value={costInput}
+                      onChange={(e) => setCostInput(e.target.value)}
+                      inputMode="decimal"
+                      className="h-[36px] w-full rounded-[8px] border border-[#E7E9EE] bg-[#FAFBFC] px-2.5 text-[13px] text-ink outline-none focus:border-brand"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] text-muted">买入净值</span>
+                    <input
+                      value={buyNavInput}
+                      onChange={(e) => setBuyNavInput(e.target.value)}
+                      inputMode="decimal"
+                      className="h-[36px] w-full rounded-[8px] border border-[#E7E9EE] bg-[#FAFBFC] px-2.5 text-[13px] text-ink outline-none focus:border-brand"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] text-muted">买入日期（份额确认日）</span>
+                    <input
+                      value={buyDateInput}
+                      onChange={(e) => setBuyDateInput(e.target.value)}
+                      type="date"
+                      max={todayISO()}
+                      className="h-[36px] w-full rounded-[8px] border border-[#E7E9EE] bg-[#FAFBFC] px-2.5 text-[13px] text-ink outline-none focus:border-brand"
+                    />
+                  </label>
+                </div>
+                <div className="mt-2.5 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditOpen(false)}
+                    className="h-[38px] flex-1 rounded-[8px] bg-[#F4F5F7] text-[13px] font-medium text-muted active:opacity-90"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={saveHoldingEdit}
+                    className="h-[38px] flex-1 rounded-[8px] bg-brand text-[13px] font-semibold text-white active:opacity-90"
+                  >
+                    保存并重算
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
 
         {/* 产品信息补填 */}
         <div className="mt-3 rounded-[12px] bg-white p-3.5 shadow-card">

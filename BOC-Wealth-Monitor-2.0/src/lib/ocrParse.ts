@@ -16,6 +16,10 @@ export interface OcrParsedFields {
   navDate?: string;
   buyNav?: number;
   buyDate?: string;
+  /** 截图中没有识别到买入/确认日期，buyDate 只是默认成了今天（需用户核对，否则持仓年化会偏高） */
+  buyDateEstimated?: boolean;
+  /** 截图中没有识别到持仓收益/收益率，buyNav 只是默认按最新净值填的（需用户核对，否则持仓收益率显示 0.00%） */
+  buyNavEstimated?: boolean;
   costAmount?: number;
   profit?: number;
   profitRate?: number;
@@ -491,9 +495,26 @@ export function parseHoldingText(rawText: string): OcrParsedFields {
       }
     }
   }
+  // 没识别到持仓收益但有持仓收益率：本金 = 市值 / (1 + 收益率)
+  if (
+    result.buyNav === undefined &&
+    currentValue !== undefined &&
+    profitRate !== undefined &&
+    profitRate > -100 &&
+    shares &&
+    shares > 0
+  ) {
+    const cost = currentValue / (1 + profitRate / 100);
+    if (cost > 0) {
+      result.costAmount = round(cost, 2);
+      result.buyNav = round(cost / shares, 6);
+      result.recognized.push('买入净值（由市值与持仓收益率推算）');
+    }
+  }
   if (result.buyNav === undefined && result.navLatest !== undefined) {
     // 没有收益信息时，默认按最新净值作为买入净值，用户可在表单中修改
     result.buyNav = result.navLatest;
+    result.buyNavEstimated = true;
   }
 
   const confirmedDate = extractDateAfterLabel(text, ['份额确认日', '确认日期', '买入日期', '购买日期']);
@@ -502,6 +523,7 @@ export function parseHoldingText(rawText: string): OcrParsedFields {
     result.recognized.push('份额确认日（买入日期）');
   } else {
     result.buyDate = todayISO();
+    result.buyDateEstimated = true;
   }
 
   const maturityDate = extractDateAfterLabel(text, [

@@ -114,8 +114,23 @@ async function fetchJson(url: string): Promise<unknown> {
   }
 }
 
-/** 按代码拉取对应分片中的最新净值；所有分片都失败时抛错 */
-export async function fetchBackendQuotes(codes: string[]): Promise<Map<string, BackendQuote>> {
+export interface BackendHistoryPoint {
+  date: string;
+  nav: number;
+  /** 官方每万份收益（仅现金管理类有值） */
+  wan: number | null;
+}
+
+export interface BackendData {
+  quotes: Map<string, BackendQuote>;
+  history: Map<string, BackendHistoryPoint[]>;
+}
+
+/**
+ * 按代码拉取对应分片的「最新净值」与「每日净值历史」；所有分片都失败时抛错。
+ * 历史分片用于把云端累积的每日净值并入本机（即使多天没打开 App，也能补齐 7/14 日收益所需的历史点）。
+ */
+export async function fetchBackendData(codes: string[]): Promise<BackendData> {
   const unique = [...new Set(codes.map((c) => c.trim()).filter(Boolean))];
   const byPrefix = new Map<string, string[]>();
   for (const code of unique) {
@@ -126,50 +141,87 @@ export async function fetchBackendQuotes(codes: string[]): Promise<Map<string, B
   }
 
   const quotes = new Map<string, BackendQuote>();
+  const history = new Map<string, BackendHistoryPoint[]>();
   const bases = backendBases();
   let success = 0;
   let lastError: unknown = null;
 
   await Promise.all(
     [...byPrefix.entries()].map(async ([prefix, list]) => {
-      let json: { items?: Record<string, unknown[]> } | null = null;
+      type Shard = { items?: Record<string, unknown[]> };
+      let latest: Shard | null = null;
+      let hist: Shard | null = null;
       for (const base of bases) {
-        try {
-          json = (await fetchJson(`${base}/latest/${prefix}.json`)) as {
-            items?: Record<string, unknown[]>;
-          };
-          break;
-        } catch (error) {
-          lastError = error;
+        if (!latest) {
+          try {
+            latest = (await fetchJson(`${base}/latest/${prefix}.json`)) as Shard;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        if (!hist) {
+          try {
+            hist = (await fetchJson(`${base}/history/${prefix}.json`)) as Shard;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        if (latest && hist) break;
+      }
+      if (!latest && !hist) return;
+      success += 1;
+
+      if (latest) {
+        const items = latest.items ?? {};
+        for (const code of list) {
+          const raw = items[code] ?? items[code.toUpperCase()] ?? items[code.toLowerCase()];
+          if (!Array.isArray(raw)) continue;
+          const [name, nav, date, accNav, wan, chg, y7, y14] = raw;
+          const navNum = numOrNull(nav);
+          if (
+            navNum === null ||
+            !(navNum > 0) ||
+            typeof date !== 'string' ||
+            !/^\d{4}-\d{2}-\d{2}$/.test(date)
+          ) {
+            continue;
+          }
+          quotes.set(code, {
+            code,
+            name: typeof name === 'string' ? name : '',
+            nav: navNum,
+            navDate: date,
+            accNav: numOrNull(accNav),
+            wan: numOrNull(wan),
+            dailyChange: numOrNull(chg),
+            yield7d: numOrNull(y7),
+            yield14d: numOrNull(y14),
+          });
         }
       }
-      if (!json) return;
-      success += 1;
-      const items = json.items ?? {};
-      for (const code of list) {
-        const raw = items[code] ?? items[code.toUpperCase()] ?? items[code.toLowerCase()];
-        if (!Array.isArray(raw)) continue;
-        const [name, nav, date, accNav, wan, chg, y7, y14] = raw;
-        const navNum = numOrNull(nav);
-        if (
-          navNum === null ||
-          !(navNum > 0) ||
-          typeof date !== 'string' ||
-          !/^\d{4}-\d{2}-\d{2}$/.test(date)
-        ) {
-          continue;
+
+      if (hist) {
+        const items = hist.items ?? {};
+        for (const code of list) {
+          const raw = items[code] ?? items[code.toUpperCase()] ?? items[code.toLowerCase()];
+          if (!Array.isArray(raw)) continue;
+          const points: BackendHistoryPoint[] = [];
+          for (const p of raw) {
+            if (!Array.isArray(p)) continue;
+            const [date, nav, wan] = p;
+            const navNum = numOrNull(nav);
+            if (
+              typeof date !== 'string' ||
+              !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+              navNum === null ||
+              !(navNum > 0)
+            ) {
+              continue;
+            }
+            points.push({ date, nav: navNum, wan: numOrNull(wan) });
+          }
+          if (points.length > 0) history.set(code, points);
         }
-        quotes.set(code, {
-          code,
-          name: typeof name === 'string' ? name : '',
-          nav: navNum,
-          navDate: date,
-          accNav: numOrNull(accNav),
-          wan: numOrNull(wan),
-          dailyChange: numOrNull(chg),
-          yield7d: numOrNull(y7),
-          yield14d: numOrNull(y14),
-        });
       }
     }),
   );
@@ -177,15 +229,16 @@ export async function fetchBackendQuotes(codes: string[]): Promise<Map<string, B
   if (success === 0) {
     throw lastError instanceof Error ? lastError : new Error('云端净值数据暂不可用');
   }
-  return quotes;
+  return { quotes, history };
 }
 
 /**
  * 用云端公开净值刷新本机产品（只更新净值/日期/7 日/14 日/万收，不动持仓份额与本金）：
  * - 云端净值日期不早于本机时才覆盖（避免用旧数据倒退）；
- * - 把该净值点并入本机净值历史（同日覆盖），供走势图与手动更新继续使用；
+ * - 把云端每日净值历史（history 分片）与最新净值点并入本机净值历史（同日以官网为准），
+ *   这样即使几天没打开 App，也能补齐 7/14 日收益所需的历史点；
  * - 7/14 日收益优先用云端按累计历史算出的值，其次按合并后的本机历史计算，最后保留原值；
- * - 万份收益优先用官网明确值，其次保留原值，最后由相邻净值估算。
+ * - 万份收益优先用官网明确值，其次按合并后的相邻净值估算，最后保留原值。
  */
 export async function syncNavFromBackend(repo: LocalRepository): Promise<BackendSyncResult> {
   const state: LocalDatabaseState = await repo.load();
@@ -194,9 +247,9 @@ export async function syncNavFromBackend(repo: LocalRepository): Promise<Backend
     return { ok: true, updated: 0, latestDate: null, missing: [], message: '暂无产品' };
   }
 
-  let quotes: Map<string, BackendQuote>;
+  let data: BackendData;
   try {
-    quotes = await fetchBackendQuotes(codes);
+    data = await fetchBackendData(codes);
   } catch {
     writeMeta({ ...readMeta(), checkedAt: Date.now(), lastAttemptOk: false });
     return {
@@ -211,62 +264,80 @@ export async function syncNavFromBackend(repo: LocalRepository): Promise<Backend
   let updated = 0;
   let latestDate: string | null = null;
   const missing: string[] = [];
-  const updatedNames: string[] = [];
 
   for (const product of [...state.products]) {
-    const quote = quotes.get(product.code);
-    if (!quote) {
+    const quote = data.quotes.get(product.code);
+    const remoteHistory = data.history.get(product.code) ?? [];
+    if (!quote && remoteHistory.length === 0) {
       missing.push(product.code);
       continue;
     }
-    if (quote.navDate > (latestDate ?? '')) latestDate = quote.navDate;
-    if (quote.navDate < product.navDate) continue;
+    if (quote) {
+      if (quote.navDate > (latestDate ?? '')) latestDate = quote.navDate;
+      // 云端净值日期早于本机（例如手动补录过更新的净值）时不倒退
+      if (quote.navDate < product.navDate) continue;
+    }
 
-    const history = state.navHistory.filter((n) => n.productId === product.id);
-    const samePoint = history.find((n) => n.date === quote.navDate);
-    const merged: NavHistory[] = history.filter((n) => n.date !== quote.navDate);
-    merged.push({
-      id: `nav-${product.id}-${quote.navDate}`,
-      productId: product.id,
-      date: quote.navDate,
-      nav: quote.nav,
-      tenThousandYield: null,
-    });
-    merged.sort((a, b) => a.date.localeCompare(b.date));
+    const localHistory = state.navHistory.filter((n) => n.productId === product.id);
+    // 以日期为键合并：先放本机已有的点，再用云端每日历史与最新报价覆盖同一日期（官网数据为准）
+    const byDate = new Map<string, NavHistory>();
+    for (const point of localHistory) byDate.set(point.date, point);
+    const applyPoint = (date: string, nav: number, wan: number | null) => {
+      const existing = byDate.get(date);
+      byDate.set(date, {
+        id: `nav-${product.id}-${date}`,
+        productId: product.id,
+        date,
+        nav,
+        tenThousandYield: wan ?? existing?.tenThousandYield ?? null,
+      });
+    };
+    for (const point of remoteHistory) applyPoint(point.date, point.nav, point.wan);
+    if (quote) {
+      const existing = byDate.get(quote.navDate);
+      applyPoint(quote.navDate, quote.nav, quote.wan ?? existing?.tenThousandYield ?? null);
+    }
+    const merged = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
 
     const computed = computeMetricsFromHistory(merged, state.settings.calc);
-    const nextYield7d = quote.yield7d ?? computed.yield7d ?? product.yield7d;
-    const nextYield14d = quote.yield14d ?? computed.yield14d ?? product.yield14d;
-    const nextWan = quote.wan ?? product.tenThousandYield ?? computed.tenThousandYield;
+    const nextYield7d = quote?.yield7d ?? computed.yield7d ?? product.yield7d;
+    const nextYield14d = quote?.yield14d ?? computed.yield14d ?? product.yield14d;
+    const nextWan = quote?.wan ?? computed.tenThousandYield ?? product.tenThousandYield;
 
-    const navChanged = product.navLatest !== quote.nav || product.navDate !== quote.navDate;
+    // 最新净值点记录最终采用的万份收益，供走势图与金币表口径一致
+    const lastPoint = merged[merged.length - 1];
+    if (lastPoint && nextWan !== null && lastPoint.tenThousandYield !== nextWan) {
+      merged[merged.length - 1] = { ...lastPoint, tenThousandYield: nextWan };
+    }
+
+    const nextNavLatest = quote ? quote.nav : product.navLatest;
+    const nextNavDate = quote ? quote.navDate : product.navDate;
+    const navChanged = product.navLatest !== nextNavLatest || product.navDate !== nextNavDate;
     const metricsChanged =
       product.yield7d !== nextYield7d ||
       product.yield14d !== nextYield14d ||
       product.tenThousandYield !== nextWan;
-    const historyChanged =
-      !samePoint ||
-      samePoint.nav !== quote.nav ||
-      (samePoint.tenThousandYield ?? null) !== (nextWan ?? null);
+    const localKey = localHistory
+      .map((n) => `${n.date}:${n.nav}:${n.tenThousandYield ?? ''}`)
+      .sort()
+      .join('|');
+    const mergedKey = merged
+      .map((n) => `${n.date}:${n.nav}:${n.tenThousandYield ?? ''}`)
+      .join('|');
+    const historyChanged = localKey !== mergedKey;
     if (!navChanged && !metricsChanged && !historyChanged) continue;
 
     const next: Product = {
       ...product,
-      navLatest: quote.nav,
-      navDate: quote.navDate,
+      navLatest: nextNavLatest,
+      navDate: nextNavDate,
       yield7d: nextYield7d,
       yield14d: nextYield14d,
       tenThousandYield: nextWan,
     };
     await repo.upsertProduct(next);
-    if (historyChanged) {
-      await repo.replaceNavHistory(
-        product.id,
-        merged.map((n) => (n.date === quote.navDate ? { ...n, tenThousandYield: nextWan } : n)),
-      );
-    }
+    if (historyChanged) await repo.replaceNavHistory(product.id, merged);
     updated += 1;
-    if (!updatedNames.includes(product.name)) updatedNames.push(product.name);
   }
 
   writeMeta({
