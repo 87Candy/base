@@ -1,5 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   CalendarDays,
   ChevronDown,
   ChevronRight,
@@ -26,6 +28,7 @@ import {
   earliestRedeemOf,
   formatCapturedAt,
   getIpoStatus,
+  ipoAnnualizedMean,
   ipoShortDate,
   issuanceRhythm,
   openTypeText,
@@ -34,7 +37,9 @@ import {
   resolveComparablePool,
   resolveIpoSnapshot,
   runDays,
+  sortIpoByAnnualized,
   sortIpoProducts,
+  type IpoSortKey,
   type IpoStatus,
 } from '../lib/ipo';
 
@@ -45,6 +50,12 @@ const FILTERS: { key: FilterKey; label: string }[] = [
   { key: 'subscribable', label: '可认购' },
   { key: 'agency', label: '代销' },
   { key: 'ended', label: '已截止 / 已成立' },
+];
+
+const SORTS: { key: IpoSortKey; label: string }[] = [
+  { key: 'default', label: '默认排序' },
+  { key: 'annualized_desc', label: '年化↓ 高→低' },
+  { key: 'annualized_asc', label: '年化↑ 低→高' },
 ];
 
 function statusPillClass(st: IpoStatus): string {
@@ -58,11 +69,11 @@ function statusPillClass(st: IpoStatus): string {
 function statusText(st: IpoStatus, p: IpoNewProduct): string {
   // 仅从中国银行代销净值列表发现上架、募集期尚未披露
   if (!p.datesConfirmed) {
-    if (st.key === 'listed') return st.days === 0 ? '今日上架' : `已上架 ${st.days} 天`;
-    return `已上架 ${shortDate(p.listingDate ?? p.subscribeStart)}`;
+    if (st.key === 'listed') return st.days === 0 ? '待披露 · 今日上架' : `待披露 · 已上架 ${st.days} 天`;
+    return `待披露 · 已上架 ${shortDate(p.listingDate ?? p.subscribeStart)}`;
   }
   if (st.key === 'open') return st.days === 0 ? '募集中 · 今日截止' : `募集中 · 剩 ${st.days} 天`;
-  if (st.key === 'upcoming') return st.days <= 1 ? '即将发售 · 明日开售' : `即将发售 · ${st.days} 天后`;
+  if (st.key === 'upcoming') return st.days <= 1 ? '计划上市 · 明日开售' : `计划上市 · ${st.days} 天后开售`;
   if (st.key === 'closed') {
     if (!p.establishDate) return `已截止 · ${shortDate(p.subscribeEnd)} 截止`;
     return st.days === 1 ? '已截止 · 明日成立' : `已截止 · ${st.days} 天后成立`;
@@ -105,6 +116,7 @@ export function IpoPage() {
   const today = todayISO();
   const snapshot = resolveIpoSnapshot(db.ipoSnapshot);
   const [filter, setFilter] = useState<FilterKey>('all');
+  const [sort, setSort] = useState<IpoSortKey>('default');
   const [detailId, setDetailId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [showHow, setShowHow] = useState(false);
@@ -116,6 +128,7 @@ export function IpoPage() {
   );
   const sorted = useMemo(() => sortIpoProducts(snapshot.products, today), [snapshot.products, today]);
   const counts = useMemo(() => countIpoStatus(snapshot.products, today), [snapshot.products, today]);
+  // 可认购 = 募集中 + 计划上市（已披露募集期、尚未开售）+ 待披露（已上架、募集期未披露）
   const subscribable = counts.open + counts.upcoming + counts.listed;
   const ended = counts.closed + counts.established;
   const agencyCount = useMemo(() => sorted.filter((p) => p.saleType === '代销').length, [sorted]);
@@ -136,6 +149,15 @@ export function IpoPage() {
       return key === 'closed' || key === 'established';
     });
   }, [filter, sorted, today]);
+
+  const displayed = useMemo(() => {
+    if (sort === 'default') return filtered;
+    return sortIpoByAnnualized(filtered, library, sort === 'annualized_desc' ? 'desc' : 'asc');
+  }, [filtered, library, sort]);
+  const noAnnualizedCount = useMemo(
+    () => (sort === 'default' ? 0 : filtered.filter((p) => ipoAnnualizedMean(p, library) === null).length),
+    [filtered, library, sort],
+  );
 
   const detailProduct = detailId ? sorted.find((p) => p.id === detailId) ?? null : null;
 
@@ -174,12 +196,23 @@ export function IpoPage() {
           <div className="relative mt-3 flex items-end gap-1.5">
             <span className="text-[28px] font-bold leading-none text-brand tabular-nums">{subscribable}</span>
             <span className="pb-[2px] text-[12px] text-ink">只可认购</span>
-            <span className="pb-[2px] text-[11px] text-muted">
-              {counts.open > 0 ? `募集中 ${counts.open}` : '暂无在募'}
-              {counts.upcoming > 0 ? ` · 即将发售 ${counts.upcoming}` : ''}
-              {counts.listed > 0 ? ` · 新上架 ${counts.listed}` : ''}
-              {ended > 0 ? ` · 已截止/成立 ${ended}` : ''}
-            </span>
+            <span className="pb-[2px] text-[11px] text-muted">含计划上市 / 待披露新品</span>
+          </div>
+          <div className="relative mt-2.5 grid grid-cols-4 gap-1.5">
+            {(
+              [
+                { label: '募集中', sub: '在售', value: counts.open, numClass: 'text-brand', boxClass: 'bg-[#FFF1E6]' },
+                { label: '计划上市', sub: '即将发售', value: counts.upcoming, numClass: 'text-[#3B6FE0]', boxClass: 'bg-[#EEF4FF]' },
+                { label: '待披露', sub: '新上架', value: counts.listed, numClass: 'text-[#6257D6]', boxClass: 'bg-[#F1F0FF]' },
+                { label: '已截止/成立', sub: '不可认购', value: ended, numClass: 'text-[#6E7785]', boxClass: 'bg-[#F4F5F7]' },
+              ] as const
+            ).map((s) => (
+              <div key={s.label} className={`rounded-[8px] px-1 py-1.5 text-center ${s.boxClass}`}>
+                <div className={`text-[15px] font-bold leading-[19px] tabular-nums ${s.numClass}`}>{s.value}</div>
+                <div className="mt-[1px] text-[10px] font-medium leading-[13px] text-ink">{s.label}</div>
+                <div className="text-[9px] leading-[12px] text-[#9AA1AE]">{s.sub}</div>
+              </div>
+            ))}
           </div>
           <div className="relative mt-1.5 text-[11.5px] text-muted">{issuanceRhythm(snapshot, today)}</div>
           <div className="relative mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[#6E7785]">
@@ -232,6 +265,10 @@ export function IpoPage() {
             <p>
               <span className="font-medium text-ink">代销新品也会统计：</span>
               只要中国银行能买（中银理财自营 + 中国银行代销），都归入本页。中行官网「代销理财产品净值」列表里，一只产品首日上架时单位净值/累计净值均为 1.0000、万份收益 0.0000 且 7 日/日增长列为空，据此发现光大、浦银、交银、广银、兴银、汇华、工银、华夏等代销上架新品；这类记录的募集期、成立日以中行 App 为准。
+            </p>
+            <p>
+              <span className="font-medium text-ink">未开卖的新品也计入统计：</span>
+              「计划上市」指官网已披露募集期与成立日、但今天还没到开售日的新品（即将发售）；「待披露」指已在中行代销净值列表上架、募集期/成立日尚未公开的新品（新上架）。两类都计入「只可认购」与打新角标，在统计栏单独列数。
             </p>
             <p>
               <span className="font-medium text-ink">过往同类年化来自各家官网：</span>
@@ -288,12 +325,41 @@ export function IpoPage() {
           })}
         </div>
 
+        {/* 年化排序 */}
+        <div className="no-scrollbar mt-2 flex items-center gap-1.5 overflow-x-auto">
+          <span className="shrink-0 text-[10.5px] text-muted">年化排序</span>
+          {SORTS.map((s) => {
+            const active = sort === s.key;
+            const Icon =
+              s.key === 'annualized_desc' ? ArrowDownWideNarrow : s.key === 'annualized_asc' ? ArrowUpNarrowWide : null;
+            return (
+              <button
+                key={s.key}
+                type="button"
+                onClick={() => setSort(s.key)}
+                className={`flex shrink-0 items-center gap-1 rounded-full px-2.5 py-[5px] text-[11px] font-medium transition ${
+                  active ? 'bg-[#FFF1E6] text-brand' : 'bg-white text-muted shadow-card'
+                }`}
+              >
+                {Icon && <Icon className="h-3 w-3" />}
+                {s.label}
+              </button>
+            );
+          })}
+        </div>
+        {sort !== 'default' && (
+          <div className="mt-1.5 px-1 text-[10px] leading-[15px] text-muted">
+            按卡片上的「同类过往年化均值」排序
+            {noAnnualizedCount > 0 ? `，${noAnnualizedCount} 只暂无可比样本排在最后` : ''}
+          </div>
+        )}
+
         {/* 新品列表 */}
         <div className="mt-2.5 space-y-2.5">
-          {filtered.map((p) => (
+          {displayed.map((p) => (
             <IpoCard key={p.id} product={p} today={today} library={library} onOpen={() => setDetailId(p.id)} />
           ))}
-          {filtered.length === 0 && (
+          {displayed.length === 0 && (
             <div className="rounded-[12px] bg-white px-4 py-8 text-center text-[12px] text-muted shadow-card">
               当前筛选下没有产品，切到「全部」看看
             </div>

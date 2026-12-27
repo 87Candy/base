@@ -29,15 +29,15 @@ export function getIpoStatus(product: IpoNewProduct, today: string): IpoStatus {
     if (age >= 0 && age <= RECENT_LISTING_DAYS) {
       return {
         key: 'listed',
-        label: '已上架',
-        hint: '募集期以中行 App 为准',
+        label: '待披露',
+        hint: '已上架，募集期以中行 App 为准',
         days: age,
         urgent: age >= 5,
       };
     }
     return {
       key: 'closed',
-      label: '已上架',
+      label: '待披露',
       hint: `上架于 ${shortDate(listing)}`,
       days: age,
       urgent: false,
@@ -48,7 +48,7 @@ export function getIpoStatus(product: IpoNewProduct, today: string): IpoStatus {
     const days = daysBetween(today, product.subscribeStart);
     return {
       key: 'upcoming',
-      label: '即将发售',
+      label: '计划上市',
       hint: days <= 1 ? '明日开售' : `${days} 天后开售`,
       days,
       urgent: days <= 1,
@@ -92,7 +92,39 @@ const STATUS_ORDER: Record<IpoStatusKey, number> = {
   established: 4,
 };
 
-/** 排序：募集中（快截止的在前）→ 已上架 → 即将发售 → 已截止 → 已成立 */
+export type IpoSortKey = 'default' | 'annualized_desc' | 'annualized_asc';
+
+/** 同类过往年化均值（与卡片展示一致：默认两只可比样本的均值）；无样本返回 null */
+export function ipoAnnualizedMean(
+  product: IpoNewProduct,
+  library: Record<string, IpoComparable> = IPO_COMPARABLE_LIBRARY,
+): number | null {
+  const defaults = defaultComparableCodes(product, library)
+    .map((code) => library[code])
+    .filter((c): c is IpoComparable => Boolean(c));
+  if (defaults.length === 0) return null;
+  return buildIpoPattern(product, defaults).mean;
+}
+
+/** 按同类过往年化均值排序；没有可比样本的始终排在最后，并保持原有相对顺序 */
+export function sortIpoByAnnualized(
+  products: IpoNewProduct[],
+  library: Record<string, IpoComparable>,
+  dir: 'desc' | 'asc',
+): IpoNewProduct[] {
+  return products
+    .map((p, index) => ({ p, index, mean: ipoAnnualizedMean(p, library) }))
+    .sort((a, b) => {
+      if (a.mean === null && b.mean === null) return a.index - b.index;
+      if (a.mean === null) return 1;
+      if (b.mean === null) return -1;
+      if (b.mean !== a.mean) return dir === 'desc' ? b.mean - a.mean : a.mean - b.mean;
+      return a.index - b.index;
+    })
+    .map((x) => x.p);
+}
+
+/** 排序：募集中（快截止的在前）→ 待披露（已上架）→ 计划上市 → 已截止 → 已成立 */
 export function sortIpoProducts(products: IpoNewProduct[], today: string): IpoNewProduct[] {
   return [...products].sort((a, b) => {
     const sa = getIpoStatus(a, today);

@@ -1,5 +1,5 @@
 /* 净值观察 PWA Service Worker：静态资源缓存 + 离线可打开 */
-const CACHE_NAME = 'net-value-watch-v12';
+const CACHE_NAME = 'net-value-watch-v13';
 const ROOT = new URL('./', self.registration.scope);
 const INDEX_URL = new URL('index.html', ROOT).href;
 const CORE_ASSETS = [
