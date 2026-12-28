@@ -1,6 +1,7 @@
 import { createWorkBuddyCloud } from '@tencent-ai/workbuddy-cloud-sdk';
 import type { CloudSession, CloudUser } from '@tencent-ai/workbuddy-cloud-sdk';
 import type { LocalDatabaseState } from '../types';
+import { hasRealHoldings } from '../data/mock';
 
 /**
  * 云端账号与多设备同步（WorkBuddy 云服务）
@@ -177,6 +178,16 @@ export async function pushCloudState(
   return { updatedAt, error: null };
 }
 
+/**
+ * 当前页面是否运行在支持云端登录的域名下：
+ * WorkBuddy 云站点（*.workbuddy.host）或本地调试；GitHub Pages 免登录分享版不支持登录同步。
+ */
+export function isCloudHosting(): boolean {
+  if (typeof window === 'undefined') return false;
+  const h = window.location.hostname;
+  return h === 'localhost' || h === '127.0.0.1' || h.endsWith('.workbuddy.host');
+}
+
 export interface CloudReconcileOutcome {
   action: 'pull' | 'push' | 'none';
   state?: LocalDatabaseState;
@@ -185,7 +196,8 @@ export interface CloudReconcileOutcome {
 
 /**
  * 登录成功 / 手动同步时的对账：
- * - 云端没有数据：本机数据首次上传（换账号时不自动上传上一个账号的本机数据）
+ * - 本机只有示例数据（或没有真实持仓）：绝不上传，云端有数据就拉取云端，避免示例数据覆盖真实持仓
+ * - 云端没有数据：本机有真实持仓才首次上传（换账号时不自动上传上一个账号的本机数据）
  * - 云端有数据且本机无改动：拉取云端
  * - 两边都有：本机改动时间晚于云端 → 上传；否则以云端为准
  */
@@ -202,6 +214,7 @@ export async function reconcileCloudState(
   const sameOwner = !knownOwner || knownOwner === user.id;
   const dirtyAt = meta.dirtyAt ?? 0;
   const remoteTime = remote ? Date.parse(remote.updated_at) || 0 : 0;
+  const localHasData = hasRealHoldings(localState);
 
   const doPush = async (message: string): Promise<CloudReconcileOutcome> => {
     const res = await pushCloudState(localState, user.name ?? null);
@@ -218,11 +231,25 @@ export async function reconcileCloudState(
   };
 
   if (opts.manual) {
-    if (remote && !dirtyAt) return doPull('已从云端更新本机数据');
+    if (remote && (!dirtyAt || !localHasData)) return doPull('已从云端更新本机数据');
+    if (!remote && !localHasData) {
+      writeSyncMeta({ ownerId: user.id, lastSyncedAt: new Date().toISOString() });
+      return {
+        action: 'none',
+        message: '云端暂无数据；本机当前是示例数据，录入你的持仓后会自动备份到云端',
+      };
+    }
     return doPush('已同步到云端（仅你的账号可见）');
   }
 
   if (!remote) {
+    if (!localHasData) {
+      writeSyncMeta({ ownerId: user.id, lastSyncedAt: new Date().toISOString() });
+      return {
+        action: 'none',
+        message: '已登录；云端暂无持仓数据，本机当前是示例数据，录入你的持仓后会自动备份',
+      };
+    }
     if (!sameOwner) {
       writeSyncMeta({ ...meta, ownerId: user.id });
       return {
@@ -232,6 +259,9 @@ export async function reconcileCloudState(
     }
     return doPush('已把本机数据备份到你的云端账号');
   }
+
+  // 本机只有示例数据：一律以云端为准，绝不用示例数据覆盖云端真实持仓
+  if (!localHasData) return doPull('已从云端载入你的持仓');
 
   // 换了账号且云端已有该账号数据：一律以云端为准，避免把上一个账号的本机数据传进新账号
   if (!sameOwner) return doPull('已载入当前账号的云端数据');

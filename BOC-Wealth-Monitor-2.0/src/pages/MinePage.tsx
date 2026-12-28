@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Cloud, Database, Download, LogIn, LogOut, RefreshCw, Share, ShieldCheck, Trash2, Upload, Wifi, WifiOff } from 'lucide-react';
+import { ClipboardCopy, ClipboardPaste, Cloud, Database, Download, LogIn, LogOut, RefreshCw, Share, ShieldCheck, Trash2, Upload, Wifi, WifiOff } from 'lucide-react';
 import { useStore } from '../services/store';
+import { isCloudHosting } from '../services/cloud';
 import { isIOSDevice, isStandaloneMode, subscribeOnlineStatus } from '../services/pwa';
+import { decodeTransfer, encodeTransfer } from '../lib/transfer';
 import { OFFICIAL_ADAPTER_SPECS } from '../adapters/SourceAdapter';
 import type { YieldMode } from '../types';
 
@@ -88,24 +90,37 @@ export function MinePage() {
         {!cloudChecked ? (
           <p className="mt-2 text-[11px] leading-[17px] text-muted">正在检查登录状态…</p>
         ) : !cloudUser ? (
-          <>
-            <p className="mt-1.5 text-[11px] leading-[17px] text-muted">
-              当前未登录：数据只保存在本机，换手机或清浏览器数据会丢失。登录 WorkBuddy 账号后，持仓、净值记录与设置会自动备份到你的专属云端空间，
-              换设备登录同一账号即可恢复；云端按账号隔离，仅你自己可见。
-            </p>
-            <button
-              type="button"
-              onClick={() => void signInCloud()}
-              disabled={cloudBusyLogin}
-              className="mt-2.5 flex h-[38px] w-full items-center justify-center gap-1.5 rounded-[8px] bg-brand text-[13px] font-medium text-white disabled:opacity-70"
-            >
-              <LogIn className="h-4 w-4" />
-              {cloudBusyLogin ? '正在前往 WorkBuddy 授权…' : '使用 WorkBuddy 账号登录并同步'}
-            </button>
-            <p className="mt-1.5 text-[10px] leading-[15px] text-muted">
-              未登录也可以继续离线使用；登录只用于把你自己的数据存到你自己的账号下。
-            </p>
-          </>
+          !isCloudHosting() ? (
+            <>
+              <p className="mt-1.5 text-[11px] leading-[17px] text-muted">
+                当前是<strong className="font-medium text-ink">免登录分享版</strong>（朋友访问地址）：数据只保存在这台设备的浏览器里，
+                <strong className="font-medium text-ink">不会同步到云端</strong>，换设备或清浏览器数据就会丢失。
+              </p>
+              <p className="mt-1.5 text-[11px] leading-[17px] text-muted">
+                要登录并同步自己的持仓，请用发布者给你的<strong className="font-medium text-ink">专属登录链接</strong>打开本应用。
+                如果这台手机里已经录了持仓，可先点下方「复制迁移码」，再到登录链接里点「粘贴迁移码」导入，导入后会自动上传云端。
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="mt-1.5 text-[11px] leading-[17px] text-muted">
+                当前未登录：数据只保存在本机，换手机或清浏览器数据会丢失。登录 WorkBuddy 账号后，持仓、净值记录与设置会自动备份到你的专属云端空间，
+                换设备登录同一账号即可恢复；云端按账号隔离，仅你自己可见。
+              </p>
+              <button
+                type="button"
+                onClick={() => void signInCloud()}
+                disabled={cloudBusyLogin}
+                className="mt-2.5 flex h-[38px] w-full items-center justify-center gap-1.5 rounded-[8px] bg-brand text-[13px] font-medium text-white disabled:opacity-70"
+              >
+                <LogIn className="h-4 w-4" />
+                {cloudBusyLogin ? '正在前往 WorkBuddy 授权…' : '使用 WorkBuddy 账号登录并同步'}
+              </button>
+              <p className="mt-1.5 text-[10px] leading-[15px] text-muted">
+                未登录也可以继续离线使用；登录只用于把你自己的数据存到你自己的账号下。
+              </p>
+            </>
+          )
         ) : (
           <>
             <div className="mt-2 flex items-center gap-2.5">
@@ -187,7 +202,7 @@ export function MinePage() {
           </ol>
         )}
         <div className="mt-2 rounded-[8px] bg-[#F7F8FA] px-2.5 py-2 text-[10px] leading-[15px] text-muted">
-          本地存储：{storageMode} · 未登录时清除浏览器数据会丢失，可用下方「导出 JSON」备份；登录后自动同步到云端。
+          本地存储：{storageMode} · 未登录时清除浏览器数据会丢失，可用下方「导出 JSON」或「复制迁移码」备份；登录后自动同步到云端。
         </div>
       </div>
 
@@ -230,13 +245,13 @@ export function MinePage() {
           <input
             ref={fileRef}
             type="file"
-            accept="application/json,.json"
+            accept="application/json,.json,text/plain"
             className="hidden"
             onChange={async (e) => {
               const file = e.target.files?.[0];
               if (!file) return;
               try {
-                await importJSON(await file.text());
+                await importJSON(await decodeTransfer(await file.text()));
               } catch {
                 showToast('导入失败：备份格式不正确');
               }
@@ -244,6 +259,50 @@ export function MinePage() {
             }}
           />
         </div>
+        <div className="grid grid-cols-2 gap-2 pb-3">
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                const code = await encodeTransfer(await exportJSON());
+                try {
+                  await navigator.clipboard.writeText(code);
+                  showToast('迁移码已复制；到登录链接的「我的 → 粘贴迁移码」导入即可');
+                } catch {
+                  window.prompt('复制下面这段迁移码，到登录链接里「粘贴迁移码」导入：', code);
+                }
+              } catch {
+                showToast('生成迁移码失败，请改用导出 JSON');
+              }
+            }}
+            className="flex items-center justify-center gap-1.5 rounded-[8px] bg-[#FFF3E8] py-2.5 text-[11px] font-medium text-brand"
+          >
+            <ClipboardCopy className="h-4 w-4" /> 复制迁移码
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              let text = '';
+              try {
+                text = await navigator.clipboard.readText();
+              } catch {
+                text = window.prompt('把刚才复制的迁移码粘贴到这里：') ?? '';
+              }
+              if (!text.trim()) return;
+              try {
+                await importJSON(await decodeTransfer(text));
+              } catch {
+                showToast('导入失败：剪贴板里不是有效的迁移码');
+              }
+            }}
+            className="flex items-center justify-center gap-1.5 rounded-[8px] bg-[#F7F8FA] py-2.5 text-[11px] text-ink"
+          >
+            <ClipboardPaste className="h-4 w-4 text-brand" /> 粘贴迁移码
+          </button>
+        </div>
+        <p className="pb-3 text-[10px] leading-[15px] text-muted">
+          迁移码 = 本机全部持仓与净值记录的压缩文本，用于在「免登录分享版」和「专属登录链接」之间搬数据，或在换手机时快速迁移；请勿发给不信任的人。
+        </p>
       </div>
 
       <div className="mb-2 mt-3 px-1 text-[12px] font-semibold text-ink">数据源开关</div>

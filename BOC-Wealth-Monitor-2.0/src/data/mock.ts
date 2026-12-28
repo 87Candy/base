@@ -255,6 +255,19 @@ export const MOCK_HOLDINGS: Holding[] = SEED_PRODUCTS.map((s) => {
 
 export const MOCK_NAV_HISTORY: NavHistory[] = MOCK_PRODUCTS.flatMap((p) => buildNavHistory(p));
 
+/** 示例持仓的 id 集合（真实持仓 id 形如 h-代码-时间戳，不会撞上） */
+export const MOCK_HOLDING_IDS: ReadonlySet<string> = new Set(MOCK_HOLDINGS.map((h) => h.id));
+
+/** 是否为初始示例持仓 */
+export function isSampleHolding(holding: { id: string }): boolean {
+  return MOCK_HOLDING_IDS.has(holding.id);
+}
+
+/** 是否含有用户自己录入的真实持仓（示例持仓 / 空数据都不算） */
+export function hasRealHoldings(state: { holdings: { id: string }[] }): boolean {
+  return state.holdings.some((h) => !MOCK_HOLDING_IDS.has(h.id));
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   sources: {
     mock: true,

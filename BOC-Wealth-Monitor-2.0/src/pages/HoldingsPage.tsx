@@ -1,14 +1,16 @@
 import { useMemo, useState } from 'react';
-import { ArrowDownWideNarrow, RefreshCw, Search, SlidersHorizontal } from 'lucide-react';
+import { ArrowDownWideNarrow, LogIn, RefreshCw, Search, SlidersHorizontal, TriangleAlert } from 'lucide-react';
 import type { Holding, Product } from '../types';
 import { useStore } from '../services/store';
+import { isCloudHosting } from '../services/cloud';
+import { hasRealHoldings } from '../data/mock';
 import { HoldingCard } from '../components/HoldingCard';
 
 type SortKey = 'value' | 'annualized' | 'default';
 type FilterKey = 'all' | 'hold' | 'redeem';
 
 export function HoldingsPage({ onSelect }: { onSelect: (productId: string) => void }) {
-  const { db, syncPublicData } = useStore();
+  const { db, syncPublicData, cloudChecked, cloudUser, cloudBusyLogin, signInCloud } = useStore();
   const [keyword, setKeyword] = useState('');
   const [sort, setSort] = useState<SortKey>('default');
   const [filter, setFilter] = useState<FilterKey>('all');
@@ -36,6 +38,9 @@ export function HoldingsPage({ onSelect }: { onSelect: (productId: string) => vo
   }, [db.holdings, db.products, keyword, sort, filter]);
 
   const totalValue = rows.reduce((sum, r) => sum + r.holding.currentValue, 0);
+  // 本机只有初始示例数据（还没录入自己的持仓）
+  const sampleOnly = db.holdings.length > 0 && !hasRealHoldings(db);
+  const cloudHost = isCloudHosting();
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -117,6 +122,48 @@ export function HoldingsPage({ onSelect }: { onSelect: (productId: string) => vo
       </div>
 
       <div className="no-scrollbar flex-1 overflow-y-auto px-2.5 pb-[104px] pt-2.5">
+        {cloudChecked && sampleOnly && (
+          <div className="mb-2.5 rounded-[12px] border border-[#FFD8B8] bg-[#FFF6EC] px-3 py-2.5">
+            <div className="flex items-start gap-2">
+              <TriangleAlert className="mt-[1px] h-4 w-4 shrink-0 text-brand" />
+              <div className="min-w-0 flex-1">
+                <div className="text-[12px] font-semibold text-[#9A4A12]">
+                  {cloudUser
+                    ? '云端暂无持仓数据，当前显示的是示例数据'
+                    : '当前显示的是示例数据，不是你的持仓'}
+                </div>
+                <div className="mt-0.5 text-[11px] leading-[16px] text-[#A8622F]">
+                  {cloudUser
+                    ? '录入你的第一只持仓后，示例数据会自动清除并备份到你的云端账号。'
+                    : cloudHost
+                      ? '登录 WorkBuddy 账号后会自动载入你云端的持仓；若你已在手机上录过数据，请在那台手机的同一个链接里登录。'
+                      : '这是免登录分享版，数据只存在本机浏览器、不会同步到云端。要同步自己的持仓，请用发布者给你的专属登录链接打开并登录。'}
+                </div>
+                {!cloudUser && cloudHost && (
+                  <button
+                    type="button"
+                    onClick={() => void signInCloud()}
+                    disabled={cloudBusyLogin}
+                    className="mt-2 inline-flex h-[32px] items-center gap-1.5 rounded-[8px] bg-brand px-3 text-[12px] font-medium text-white disabled:opacity-70"
+                  >
+                    <LogIn className="h-3.5 w-3.5" />
+                    {cloudBusyLogin ? '正在前往 WorkBuddy 授权…' : '登录并载入我的持仓'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+        {cloudChecked && !cloudUser && cloudHost && !sampleOnly && (
+          <button
+            type="button"
+            onClick={() => void signInCloud()}
+            className="mb-2.5 flex w-full items-center justify-between rounded-[10px] bg-[#FFF6EC] px-3 py-2 text-left text-[11px] text-[#9A4A12]"
+          >
+            <span>未登录 · 当前数据只保存在本机，登录后自动同步到云端</span>
+            <span className="ml-2 shrink-0 font-medium text-brand">去登录</span>
+          </button>
+        )}
         <div className="mb-2 flex items-center justify-between px-1 text-[11px] text-muted">
           <span>共 {rows.length} 个持仓</span>
           <span>

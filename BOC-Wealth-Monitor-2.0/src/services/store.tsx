@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import type { CloudUser } from '@tencent-ai/workbuddy-cloud-sdk';
 import type { Holding, LocalDatabaseState, NavHistory, Product, SettingsPatch } from '../types';
 import { repository, seedState } from '../lib/storage';
+import { hasRealHoldings, MOCK_PRODUCTS } from '../data/mock';
 import { refreshPublicData, type RefreshReport } from './dataService';
 import { refreshIpoFromOfficial, type IpoRefreshResult } from './ipoOfficial';
 import { shouldAutoSyncNav, syncNavFromBackend } from './navBackend';
@@ -149,6 +150,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (!meta.dirtyAt) return;
       const sentDirty = meta.dirtyAt;
       const local = structuredClone(await repository.load());
+      // 本机只有示例数据 / 没有真实持仓时绝不上传，避免把示例数据覆盖到云端真实持仓
+      if (!hasRealHoldings(local)) {
+        writeSyncMeta({ ...meta, dirtyAt: undefined });
+        return;
+      }
       const res = await pushCloudState(local, user.name ?? null);
       if (res.error) {
         showToast(`云端同步失败：${res.error}`);
@@ -185,6 +191,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }, 1200);
   }, []);
   scheduleCloudPushRef.current = scheduleCloudPush;
+
+  /* 网络恢复 / 页面回到前台时，若有未上传的改动就补传一次（手机上切后台时上传可能被系统中断） */
+  useEffect(() => {
+    const retry = () => {
+      if (cloudUserRef.current && readSyncMeta().dirtyAt) flushRef.current();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') retry();
+    };
+    window.addEventListener('online', retry);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('online', retry);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
 
   const notifyLocalChange = useCallback(() => {
     markLocalDirty();
@@ -333,6 +355,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         signOutCloud: handleSignOutCloud,
         syncCloudNow,
         async addHolding(holding, product) {
+          // 首次录入真实持仓前，先清掉初始示例持仓与示例产品，避免示例数据混进自己的持仓
+          const before = await repository.load();
+          if (before.holdings.length > 0 && !hasRealHoldings(before)) {
+            for (const sample of [...before.holdings]) await repository.deleteHolding(sample.id);
+            const sampleProductIds = new Set(MOCK_PRODUCTS.map((p) => p.id));
+            for (const p of [...before.products]) {
+              if (sampleProductIds.has(p.id)) await repository.deleteProduct(p.id);
+            }
+          }
           await repository.addHolding(holding);
           if (product) {
             await repository.upsertProduct(product);
