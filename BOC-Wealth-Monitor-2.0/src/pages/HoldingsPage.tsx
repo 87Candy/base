@@ -26,7 +26,12 @@ export function HoldingsPage({ onSelect }: { onSelect: (productId: string) => vo
     }
     if (sort === 'value') list.sort((a, b) => b.holding.currentValue - a.holding.currentValue);
     if (sort === 'annualized')
-      list.sort((a, b) => b.holding.holdAnnualized - a.holding.holdAnnualized);
+      list.sort((a, b) => {
+        // 买入日期待确认的年化不可靠，排到最后
+        const av = a.holding.buyDateEstimated ? -Infinity : a.holding.holdAnnualized;
+        const bv = b.holding.buyDateEstimated ? -Infinity : b.holding.holdAnnualized;
+        return bv - av;
+      });
     return list;
   }, [db.holdings, db.products, keyword, sort, filter]);
 

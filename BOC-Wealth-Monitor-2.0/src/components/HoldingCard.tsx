@@ -42,6 +42,7 @@ export function HoldingCard({
   onClick: () => void;
 }) {
   const isHold = holding.status === 'hold';
+  const annualPending = Boolean(holding.buyDateEstimated);
   const meta = productMeta(product);
   return (
     <button
@@ -99,9 +100,9 @@ export function HoldingCard({
       {/* 五列核心指标 */}
       <div className="mt-[10px] grid grid-cols-5 items-start gap-1 border-t border-[#F0F1F4] pt-[9px]">
         <Metric
-          label="持仓年化"
-          value={fmtPercent(holding.holdAnnualized)}
-          tone={toneOf(holding.holdAnnualized)}
+          label={annualPending ? '年化待确认' : '持仓年化'}
+          value={annualPending ? '--' : fmtPercent(holding.holdAnnualized)}
+          tone={annualPending ? 'ink' : toneOf(holding.holdAnnualized)}
         />
         <Metric label="7日" value={fmtPercent(product.yield7d)} tone={toneOf(product.yield7d)} />
         <Metric label="14日" value={fmtPercent(product.yield14d)} tone={toneOf(product.yield14d)} />

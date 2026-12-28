@@ -1,10 +1,19 @@
 import type { LocalRepository } from '../lib/storage';
 import type { NavHistory } from '../types';
-import { calcHoldAnnualized, calcHoldDays, resolveProductMetrics } from '../lib/calc';
+import { calcAnnualizeDays, calcHoldAnnualized, calcHoldDays, resolveProductMetrics } from '../lib/calc';
 import { todayISO } from '../lib/format';
 
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
+}
+
+/** 从持仓 id（h-代码-时间戳）解析导入当天（北京时间 YYYY-MM-DD），用于识别「买入日期默认成今天」的旧记录 */
+function importedDateFromId(id: string): string | null {
+  const m = /-(\d{13})$/.exec(id);
+  if (!m) return null;
+  const ms = Number(m[1]);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
 /**
@@ -61,13 +70,23 @@ export async function recalcLocalMetrics(repo: LocalRepository): Promise<void> {
   for (const holding of state.holdings) {
     const product = productById.get(holding.productId);
     if (!product) continue;
+    // 兼容旧记录：导入当天默认填成今天的买入日期（截图没识别到日期），标记为待确认
+    if (holding.buyDateEstimated === undefined) {
+      const importedDate = importedDateFromId(holding.id);
+      if (importedDate && importedDate === holding.buyDate) {
+        holding.buyDateEstimated = true;
+        changed = true;
+      }
+    }
     const nextValue =
       product.navLatest > 0 && holding.shares > 0
         ? round2(holding.shares * product.navLatest)
         : holding.currentValue;
     const nextDays = calcHoldDays(holding.buyDate, today);
+    // 年化按「买入日 → 最新净值日」的天数折算，收益与天数口径一致
+    const annualizeDays = calcAnnualizeDays(holding.buyDate, product.navDate, today);
     const nextAnnualized = round2(
-      calcHoldAnnualized(nextValue, holding.costAmount, nextDays, annualDays),
+      calcHoldAnnualized(nextValue, holding.costAmount, annualizeDays, annualDays),
     );
     if (
       nextValue !== holding.currentValue ||

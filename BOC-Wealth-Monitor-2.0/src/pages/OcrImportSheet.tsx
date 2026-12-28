@@ -4,6 +4,8 @@ import { Sheet } from '../components/Sheet';
 import { recognizeHoldingScreenshot, type OcrProgress } from '../services/ocr';
 import { hasUsefulFields, type OcrParsedFields } from '../lib/ocrParse';
 import { fmtMoney, fmtNav, shortDate } from '../lib/format';
+import { shortOfficialName } from '../lib/productDisplay';
+import { lookupOfficialProduct } from '../services/navBackend';
 import type { HoldingPrefill } from './AddHoldingSheet';
 
 type Phase = 'idle' | 'running' | 'done' | 'error';
@@ -89,6 +91,34 @@ export function OcrImportSheet({
       setPhase('error');
     }
   };
+
+  // 识别出产品代码后，用官网净值列表里的官方名称覆盖 OCR 名称（如 招睿金易 → 招睿金鼎），并补全最新净值
+  const recognizedCode = fields?.code;
+  useEffect(() => {
+    if (phase !== 'done' || !recognizedCode) return;
+    const runId = runIdRef.current;
+    let cancelled = false;
+    void lookupOfficialProduct(recognizedCode).then((official) => {
+      if (cancelled || runIdRef.current !== runId || !official) return;
+      const shortName = shortOfficialName(official.name);
+      if (!shortName) return;
+      setFields((prev) => {
+        if (!prev || prev.code !== recognizedCode) return prev;
+        const nameChanged = (prev.name ?? '').trim() !== shortName;
+        return {
+          ...prev,
+          name: shortName,
+          nameCorrectedByCode: nameChanged || prev.nameCorrectedByCode,
+          navLatest: prev.navLatest ?? official.nav ?? undefined,
+          navDate: prev.navDate ?? official.navDate ?? undefined,
+          tenThousandYield: prev.tenThousandYield ?? official.wan ?? undefined,
+        };
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [phase, recognizedCode]);
 
   const handleFile = (f: File | null | undefined) => {
     if (!f) return;
@@ -231,8 +261,16 @@ export function OcrImportSheet({
               </div>
               <div className="divide-y divide-[#F4F5F7]">
                 <Row label="产品名称" value={fields.name ?? '未识别，可在下一步填写'} />
-                {fields.autoCorrected && (
-                  <Row label="错字纠正" value="已自动纠正常见形近字（如 招害 → 招睿）" />
+                {fields.nameCorrectedByCode ? (
+                  <Row
+                    label="名称校正"
+                    value={`已按产品代码 ${fields.code ?? ''} 匹配官网名称`}
+                    accent
+                  />
+                ) : (
+                  fields.autoCorrected && (
+                    <Row label="错字纠正" value="已自动纠正常见形近字（如 招害 → 招睿）" />
+                  )
                 )}
                 <Row label="产品代码" value={fields.code ?? '未识别'} />
                 {fields.channel && <Row label="渠道" value={fields.channel} />}
@@ -291,7 +329,7 @@ export function OcrImportSheet({
                   value={
                     fields.yield7d !== undefined || fields.yield14d !== undefined
                       ? '已从截图识别，可带入表单'
-                      : '截图未包含 7 日/14 日收益率，下一步可手动填写'
+                      : '截图未包含 7 日/14 日年化：下一步可手动填，留空则等每日净值历史满 7/14 天后自动算出'
                   }
                 />
                 {fields.profit !== undefined && (

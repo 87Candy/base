@@ -38,6 +38,21 @@ export function calcHoldDays(buyDate: string, refDate: string): number {
 }
 
 /**
+ * 年化折算天数：收益是截至「最新净值日」累积出来的，所以用 买入日→净值日 的天数折算，
+ * 而不是 买入日→今天（否则周末/净值滞后几天时，同样的收益会被多除几天，年化偏低）。
+ * 净值日缺失、早于买入日或晚于今天时退回按今天计算。
+ */
+export function calcAnnualizeDays(
+  buyDate: string,
+  navDate: string | null | undefined,
+  today: string,
+): number {
+  const nav = typeof navDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(navDate) ? navDate : '';
+  const ref = nav && nav >= buyDate && nav <= today ? nav : today;
+  return Math.max(1, daysBetween(buyDate, ref));
+}
+
+/**
  * 由最近 N 日净值变化计算区间收益率
  * mode = navChange：区间绝对涨幅(%)；mode = annualized：折算年化(%)
  */

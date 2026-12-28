@@ -98,6 +98,8 @@ export function HoldingDetail({
     holding && holding.costAmount > 0
       ? ((holding.currentValue - holding.costAmount) / holding.costAmount) * 100
       : null;
+  // 买入日期是导入时默认的今天（截图没识别到）：持有天数不足 1 天，年化会虚高，先显示待确认
+  const annualPending = Boolean(holding?.buyDateEstimated);
 
   const openHoldingEdit = () => {
     if (!holding) return;
@@ -106,6 +108,10 @@ export function HoldingDetail({
     setBuyNavInput(String(holding.buyNav));
     setBuyDateInput(holding.buyDate);
     setEditOpen(true);
+    // 表单在页面下方，展开后滚到可见位置，避免用户点了「去修改」看不到输入框
+    window.setTimeout(() => {
+      document.getElementById('holding-edit-section')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 80);
   };
 
   const saveHoldingEdit = async () => {
@@ -139,6 +145,7 @@ export function HoldingDetail({
       costAmount: Number(nextCost.toFixed(2)),
       buyNav: Number(nextBuyNav.toFixed(6)),
       buyDate: buyDateInput,
+      buyDateEstimated: false,
     });
     setEditOpen(false);
   };
@@ -191,13 +198,38 @@ export function HoldingDetail({
               <div className="text-[11px] text-muted">持仓市值 · 净值日 {product.navDate}</div>
             </div>
             <div className="text-right">
-              <div className={`text-[16px] font-semibold ${trendClass(holding?.holdAnnualized)}`}>
-                {fmtPercent(holding?.holdAnnualized)}
-              </div>
-              <div className="text-[11px] text-muted">持仓年化</div>
+              {annualPending ? (
+                <>
+                  <div className="text-[15px] font-semibold text-brand">待确认</div>
+                  <div className="text-[11px] text-muted">持仓年化 · 买入日期待定</div>
+                </>
+              ) : (
+                <>
+                  <div className={`text-[16px] font-semibold ${trendClass(holding?.holdAnnualized)}`}>
+                    {fmtPercent(holding?.holdAnnualized)}
+                  </div>
+                  <div className="text-[11px] text-muted">持仓年化</div>
+                </>
+              )}
             </div>
           </div>
         </div>
+
+        {annualPending && (
+          <div className="mt-3 flex items-start gap-2 rounded-[10px] bg-[#FFF6EE] px-3 py-2.5 text-[11.5px] leading-[17px] text-[#B45309]">
+            <span className="min-w-0 flex-1">
+              截图里没有买入日期，导入时默认成了今天，所以持有天数只有 1 天、年化会虚高，先不显示。
+              请在下方「持仓信息 → 编辑」里把买入日期改成银行 App 的份额确认日，保存后会立即按正确天数重算持仓年化。
+            </span>
+            <button
+              type="button"
+              onClick={openHoldingEdit}
+              className="shrink-0 rounded-full bg-brand px-2.5 py-[4px] text-[11px] font-semibold text-white active:opacity-90"
+            >
+              去修改
+            </button>
+          </div>
+        )}
 
         {/* 净值走势 */}
         <div className="mt-3 rounded-[12px] bg-white p-3.5 shadow-card">
@@ -243,12 +275,22 @@ export function HoldingDetail({
             ['投入本金', holding ? fmtMoney(holding.costAmount) : '--'],
             ['持仓收益率', fmtPercent(holdingReturn)],
             ['买入净值', holding ? fmtNav(holding.buyNav) : '--'],
-            ['买入日期', holding?.buyDate ?? '--'],
-            ['持有天数', holding ? `${holding.holdDays} 天` : '--'],
+            ['买入日期', holding ? (annualPending ? `${holding.buyDate}（待确认）` : holding.buyDate) : '--'],
+            ['持有天数', holding ? (annualPending ? '待确认' : `${holding.holdDays} 天`) : '--'],
             ['最早可赎回日', product.maturityDate ?? '无（日日开 / 随时可赎回）'],
             ['最新净值', fmtNav(product.navLatest)],
-            ['7日收益', fmtPercent(product.yield7d)],
-            ['14日收益', fmtPercent(product.yield14d)],
+            [
+              '7日收益',
+              product.yield7d !== null
+                ? fmtPercent(product.yield7d)
+                : `累积中 · 还差 ${Math.max(1, 7 - historySpanDays)} 天`,
+            ],
+            [
+              '14日收益',
+              product.yield14d !== null
+                ? fmtPercent(product.yield14d)
+                : `累积中 · 还差 ${Math.max(1, 14 - historySpanDays)} 天`,
+            ],
             ['万份收益', fmtYield(product.tenThousandYield)],
             ['数据来源', product.sourceAdapter],
           ].map(([k, v]) => (
@@ -261,7 +303,7 @@ export function HoldingDetail({
 
         {/* 编辑持仓（修正买入日期/净值/份额/本金） */}
         {holding && (
-          <div className="mt-3 rounded-[12px] bg-white p-3.5 shadow-card">
+          <div id="holding-edit-section" className="mt-3 rounded-[12px] bg-white p-3.5 shadow-card">
             <div className="flex items-center justify-between">
               <span className="text-[13px] font-semibold text-ink">持仓信息</span>
               {!editOpen && (

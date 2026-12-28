@@ -33,6 +33,8 @@ export interface Holding {
   currentValue: number;
   holdDays: number;
   holdAnnualized: number;
+  /** 截图未识别到买入日期，导入时默认成了当天（需用户核对，核对前持仓年化不可靠） */
+  buyDateEstimated?: boolean;
   status: HoldingStatus;
 }
 

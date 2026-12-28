@@ -75,6 +75,7 @@ export function AddHoldingSheet({
   const [amount, setAmount] = useState('');
   const [buyNav, setBuyNav] = useState('1.000000');
   const [buyDate, setBuyDate] = useState(todayISO());
+  const [buyDateTouched, setBuyDateTouched] = useState(false);
   const [status, setStatus] = useState<'hold' | 'redeem'>('hold');
   const [navLatest, setNavLatest] = useState('');
   const [yield7d, setYield7d] = useState('');
@@ -103,6 +104,7 @@ export function AddHoldingSheet({
     setInputMode(hasShares || prefill?.currentValue === undefined ? 'shares' : 'amount');
     setBuyNav(prefill?.buyNav ? String(prefill.buyNav) : '1.000000');
     setBuyDate(prefill?.buyDate ?? todayISO());
+    setBuyDateTouched(false);
     setStatus(prefill?.status ?? 'hold');
     setNavLatest(prefill?.navLatest ? String(prefill.navLatest) : '');
     setYield7d(
@@ -130,6 +132,8 @@ export function AddHoldingSheet({
     inputMode === 'shares' ? Number(shares) : sharesFromAmount(Number(amount), Number(buyNav));
   const currentValue = calcMarketValue(effectiveShares, effectiveNav);
   const holdDays = calcHoldDays(buyDate, todayISO());
+  // 截图没识别到买入日期、且用户还没改：年化先不展示，避免默认今天导致年化虚高
+  const buyDatePending = Boolean(prefill?.buyDateEstimated) && !buyDateTouched;
   const holdAnnualized = calcHoldAnnualized(
     currentValue,
     Number(amount) > 0 && inputMode === 'amount' ? Number(amount) : effectiveShares * Number(buyNav),
@@ -197,6 +201,7 @@ export function AddHoldingSheet({
       ),
       buyNav: Number(buyNav),
       buyDate,
+      buyDateEstimated: buyDatePending || undefined,
       currentValue: Number(currentValue.toFixed(2)),
       holdDays,
       holdAnnualized: Number(holdAnnualized.toFixed(2)),
@@ -290,7 +295,15 @@ export function AddHoldingSheet({
             <Field label="投入本金（元）" value={amount} onChange={setAmount} placeholder="100000" />
           )}
           <Field label="买入净值" value={buyNav} onChange={setBuyNav} />
-          <Field label="买入日期" type="date" value={buyDate} onChange={setBuyDate} />
+          <Field
+            label="买入日期"
+            type="date"
+            value={buyDate}
+            onChange={(v) => {
+              setBuyDate(v);
+              setBuyDateTouched(true);
+            }}
+          />
           <Field label="最新净值" value={navLatest} onChange={setNavLatest} placeholder={String(selected?.navLatest ?? '')} />
           <Field
             label="万份收益（可选）"
@@ -345,9 +358,13 @@ export function AddHoldingSheet({
           </div>
           <div className="mt-1 flex justify-between">
             <span className="text-muted">预计持仓年化</span>
-            <span className={`font-semibold tabular-nums ${trendClass(holdAnnualized)}`}>
-              {fmtPercent(holdAnnualized)}
-            </span>
+            {buyDatePending ? (
+              <span className="font-semibold text-brand">待确认（请先改买入日期）</span>
+            ) : (
+              <span className={`font-semibold tabular-nums ${trendClass(holdAnnualized)}`}>
+                {fmtPercent(holdAnnualized)}
+              </span>
+            )}
           </div>
         </div>
 

@@ -17,7 +17,7 @@ const AUTO_INTERVAL_MS = 60 * 60 * 1000;
 const RETRY_INTERVAL_MS = 15 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 15000;
 /** 前端构建版本：每次修正发布时更新，让已打开过的设备在下次打开时强制同步一次（不必等 1 小时间隔） */
-const APP_VERSION = '2026-12-27.2';
+const APP_VERSION = '2026-12-28.1';
 
 interface BackendMeta {
   checkedAt?: number;
@@ -156,6 +156,51 @@ export async function fetchIpoLive(): Promise<IpoLiveData> {
     }
   }
   return { updatedAt: null, items: [] };
+}
+
+export interface OfficialProductInfo {
+  code: string;
+  name: string;
+  nav: number | null;
+  navDate: string | null;
+  wan: number | null;
+}
+
+const officialLookupCache = new Map<string, OfficialProductInfo | null>();
+
+/**
+ * 按产品代码查云端/同源最新净值分片里的官方名称与最新净值：
+ * 用于截图 OCR 后用官网名称纠正识别错的字（如「招睿金易」→「招睿金鼎」），并补全缺失的最新净值/日期。
+ * 网络不可用或分片里没有该代码时返回 null，不影响导入流程。
+ */
+export async function lookupOfficialProduct(code: string): Promise<OfficialProductInfo | null> {
+  const norm = String(code ?? '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{5,24}$/.test(norm)) return null;
+  if (officialLookupCache.has(norm)) return officialLookupCache.get(norm) ?? null;
+  const prefix = codePrefix(norm);
+  for (const base of backendBases()) {
+    try {
+      const shard = (await fetchJson(`${base}/latest/${prefix}.json`)) as {
+        items?: Record<string, unknown[]>;
+      };
+      const raw = shard?.items?.[norm];
+      if (Array.isArray(raw)) {
+        const [name, nav, date, , wan] = raw;
+        const info: OfficialProductInfo = {
+          code: norm,
+          name: typeof name === 'string' ? name.trim() : '',
+          nav: numOrNull(nav),
+          navDate: typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null,
+          wan: numOrNull(wan),
+        };
+        officialLookupCache.set(norm, info);
+        return info;
+      }
+    } catch {
+      // 尝试下一个地址
+    }
+  }
+  return null;
 }
 
 export interface BackendHistoryPoint {

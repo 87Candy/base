@@ -30,6 +30,8 @@ export interface OcrParsedFields {
   status?: HoldingStatus;
   /** 是否对 OCR 结果做过形近字/固定错词纠正 */
   autoCorrected?: boolean;
+  /** 识别出产品代码后，已按官网净值列表里的官方名称覆盖 OCR 名称（如 招睿金易 → 招睿金鼎） */
+  nameCorrectedByCode?: boolean;
   /** 成功识别的字段说明（用于界面展示） */
   recognized: string[];
 }
