@@ -35,6 +35,7 @@ const MAX_POINTS_PER_CODE = 60;
 const ROOT = process.cwd();
 const STORE_DIR = path.resolve(ROOT, process.env.NAV_STORE_DIR || 'nav-store');
 const PUBLIC_DIR = path.resolve(ROOT, process.env.NAV_PUBLIC_DIR || 'public/data/nav');
+const IPO_PUBLIC_DIR = path.resolve(ROOT, process.env.IPO_PUBLIC_DIR || 'public/data/ipo');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -168,7 +169,8 @@ export function parseBocRows(html) {
       accNav: parseNumber(tds[3]),
       // 每万份收益仅现金管理类产品有值，0 视为无数据
       wan: wan !== null && wan > 0 ? wan : null,
-      // 「七日年收益率、净值增长率」列口径不统一，仅作参考不参与计算
+      // 七日年收益率 / 日增长率：仅用于识别新上架（首日两列均为空），不参与净值计算
+      y7: parseNumber(tds[5]),
       chg: parseNumber(tds[6]),
       date,
     });
@@ -287,6 +289,68 @@ async function writePublicShard(filePath, meta, items, updatedAt) {
       ? prev.updatedAt
       : updatedAt;
   await writeJson(filePath, { updatedAt: stableUpdatedAt, ...meta, items });
+}
+
+/** 近 N 天内在中行代销净值列表首现的新上架记录（与 App 打新页发现规则一致） */
+const IPO_RECENT_DAYS = 14;
+const IPO_EXCLUDE = /对公|机构专属|美元|外币|欧元|日元|港币|英镑|澳元|加元|机构|私行|尊享|社保|养老金/;
+const IPO_CASH_LIKE = /惠享天天|乐享天天|怡享天天|安享天添|优享天添|现金管理|现金宝|天天利|天天成长|日日金|添利宝/;
+/** 中行代销净值列表名称列为空、但已核实的打新新品（代码 → 名称）；与前端 lib/ipo.ts 的 KNOWN_IPO_NAMES 保持一致 */
+const IPO_KNOWN_NAMES = {
+  '120110D': '招银理财招睿添金日开23号',
+};
+
+/** 与前端 lib/ipo.ts detectManager 保持一致 */
+function detectIpoManager(name, code) {
+  if (name.includes('施罗德交银')) return '施罗德交银理财';
+  if (/中银理财/.test(name) || /^(CYQ|WF|WX|RX|QQ|HX|LX|YIX|AXTT|0HX|0YIX|HW)/.test(code)) return '中银理财';
+  if (/光大理财|阳光金|阳光青/.test(name) || /^EW/.test(code)) return '光大理财';
+  if (/汇华理财|财富灯塔|趋势指南|时间朋友/.test(name) || /^(DT|ZNZQ|ZNTY|PYWJ|PY2H)/.test(code)) return '汇华理财';
+  if (/浦银理财|半年鑫|季季鑫|多季鑫|月月鑫|周周鑫|双周鑫|悦享利|悦丰利|天添利|天添鑫|浦享|浦安鑫/.test(name) || /^(2301|2501)/.test(code)) return '浦银理财';
+  if (/交银理财/.test(name) || /^581/.test(code)) return '交银理财';
+  if (/广银理财|幸福添利|鎏金/.test(name) || /^1X/.test(code)) return '广银理财';
+  if (/信银理财|安盈象|慧盈象|日盈象/.test(name) || /^(AF|BF|AM)/.test(code)) return '信银理财';
+  if (/兴银理财|稳添利|稳利安盈/.test(name) || /^(9A|9K|3A)/.test(code)) return '兴银理财';
+  if (/平安理财|启元|天天成长/.test(name) || /^(TC|QW|QTCG)/.test(code)) return '平安理财';
+  if (/招银理财|招睿/.test(name) || /^1\d{4,5}[A-Z]{1,2}$/.test(code) || /^89\d{2}[A-Z]$/.test(code)) return '招银理财';
+  if (/工银理财|添利宝/.test(name) || /^2\dG/.test(code)) return '工银理财';
+  if (/建信理财/.test(name) || /^JX/.test(code)) return '建信理财';
+  if (/民生理财/.test(name) || /^FBAF/.test(code)) return '民生理财';
+  if (/华夏理财/.test(name) || /^2\d{7}$/.test(code)) return '华夏理财';
+  if (/苏银理财/.test(name) || /^J0/.test(code)) return '苏银理财';
+  if (/渤银理财/.test(name)) return '渤银理财';
+  if (/杭银理财/.test(name)) return '杭银理财';
+  return '其他理财子';
+}
+
+/**
+ * 筛出近 IPO_RECENT_DAYS 天新上架的中行代销新品：
+ * 首日特征为单位净值/累计净值 1.0000、万份收益列为空或 0、七日/日增长列为空；
+ * 部分新品（如招银理财 120110D）名称列也为空，此时按代码识别管理人并给出已知名称/占位名。
+ */
+export function collectIpoListings(byCode, today) {
+  const cutoff = addDaysISO(today, -IPO_RECENT_DAYS);
+  const items = [];
+  for (const [code, row] of byCode) {
+    if (row.nav !== 1 || row.accNav !== 1) continue;
+    if (row.wan !== null || row.chg !== null || row.y7 !== null) continue;
+    if (row.date < cutoff || row.date > today) continue;
+    const rawName = row.name || '';
+    if (rawName && (IPO_EXCLUDE.test(rawName) || IPO_CASH_LIKE.test(rawName))) continue;
+    if (!rawName && /USD|JG$/i.test(code)) continue;
+    const manager = detectIpoManager(rawName, code);
+    // 名称列为空时：已知名称优先；中银理财无名称记录多为对公/美元等，跳过；
+    // 招银理财无名称新品保留（打新页会给出「招银理财代销新品」占位名），其余理财子无名称记录先跳过，避免噪音
+    if (!rawName && !IPO_KNOWN_NAMES[code] && manager !== '招银理财') continue;
+    items.push({
+      code,
+      name: rawName || IPO_KNOWN_NAMES[code] || '',
+      manager,
+      listingDate: row.date,
+      nav: row.nav,
+    });
+  }
+  return items.sort((a, b) => b.listingDate.localeCompare(a.listingDate) || a.code.localeCompare(b.code));
 }
 
 function computePeriodYield(points, days) {
@@ -457,6 +521,24 @@ async function main() {
     prefixes,
   };
   await writeJson(path.join(PUBLIC_DIR, 'index.json'), index);
+
+  // 同步输出「中行代销新上架发现」供打新页合并（内容不变时沿用旧 updatedAt，避免无意义提交）
+  const ipoItems = collectIpoListings(byCode, today);
+  const ipoPath = path.join(IPO_PUBLIC_DIR, 'live.json');
+  const prevIpo = await readJson(ipoPath, null);
+  const ipoUpdatedAt =
+    prevIpo && prevIpo.updatedAt && JSON.stringify(prevIpo.items) === JSON.stringify(ipoItems)
+      ? prevIpo.updatedAt
+      : updatedAt;
+  await writeJson(ipoPath, {
+    updatedAt: ipoUpdatedAt,
+    source: SOURCE_NAME,
+    sourceUrl: SOURCE_URL,
+    recentDays: IPO_RECENT_DAYS,
+    items: ipoItems,
+  });
+  console.log(`[fetch-nav] 打新新上架发现 ${ipoItems.length} 只（近 ${IPO_RECENT_DAYS} 天）`);
+
   await writeJson(path.join(STORE_DIR, 'meta.json'), {
     ...index,
     updatedPoints,

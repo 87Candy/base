@@ -1,4 +1,4 @@
-import type { LocalDatabaseState, NavHistory, Product } from '../types';
+import type { IpoLiveData, IpoLiveItem, LocalDatabaseState, NavHistory, Product } from '../types';
 import type { LocalRepository } from '../lib/storage';
 import { computeMetricsFromHistory } from '../lib/calc';
 
@@ -116,6 +116,46 @@ async function fetchJson(url: string): Promise<unknown> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * 云端每日发现的中行代销新上架产品（data/ipo/live.json，随净值抓取任务一起生成）：
+ * 用于把「名称暂未披露 / 万份收益列为空」的新品（如招睿添金日开23号 120110D）并入打新页。
+ */
+export async function fetchIpoLive(): Promise<IpoLiveData> {
+  const urls: string[] = [];
+  const cloud = NAV_BACKEND_BASE.replace(/\/nav\/?$/, '/ipo/live.json');
+  if (cloud !== NAV_BACKEND_BASE) urls.push(cloud);
+  try {
+    const local = new URL('data/ipo/live.json', document.baseURI).href;
+    if (!urls.includes(local)) urls.push(local);
+  } catch {
+    // 非浏览器环境忽略
+  }
+  for (const url of urls) {
+    try {
+      const data = (await fetchJson(url)) as { updatedAt?: unknown; items?: unknown };
+      const items: IpoLiveItem[] = [];
+      if (Array.isArray(data?.items)) {
+        for (const raw of data.items as Array<Record<string, unknown>>) {
+          const code = typeof raw?.code === 'string' ? raw.code.trim() : '';
+          const listingDate = typeof raw?.listingDate === 'string' ? raw.listingDate : '';
+          if (!code || !/^\d{4}-\d{2}-\d{2}$/.test(listingDate)) continue;
+          items.push({
+            code,
+            name: typeof raw.name === 'string' ? raw.name.trim() : '',
+            manager: typeof raw.manager === 'string' ? raw.manager : '',
+            listingDate,
+            nav: numOrNull(raw.nav),
+          });
+        }
+      }
+      return { updatedAt: typeof data?.updatedAt === 'string' ? data.updatedAt : null, items };
+    } catch {
+      // 尝试下一个地址
+    }
+  }
+  return { updatedAt: null, items: [] };
 }
 
 export interface BackendHistoryPoint {

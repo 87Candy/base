@@ -16,7 +16,7 @@ import {
   addDays,
   todayISO,
 } from '../lib/format';
-import { detectManager, detectStrategy, matchComparables, parseTermFromName } from '../lib/ipo';
+import { KNOWN_IPO_NAMES, detectManager, detectStrategy, matchComparables, parseTermFromName } from '../lib/ipo';
 
 /**
  * 打新页多源公开信息实时抓取（均只读取各机构官网/中国银行官网的公开页面与公开接口，
@@ -370,10 +370,15 @@ async function fetchBocNavListing(config: FetchConfig, skipCodes: Set<string>): 
   const byCode = new Map<string, BocNavRow>();
   for (const page of okPages) {
     for (const row of parseBocNavHtml(page.data)) {
-      if (!row.name || !row.date) continue;
-      if (row.nav !== '1.0000' || row.acc !== '1.0000' || row.wan !== '0.0000') continue;
+      if (!row.date) continue;
+      // 新上架首日：单位净值/累计净值均为 1.0000，万份收益列为空或 0.0000，7 日/日增长列为空。
+      // 招银理财等部分新品首日「产品名称」「万份收益」列为空（如 120110D 招睿添金日开23号），不能因名称为空而漏掉。
+      if (row.nav !== '1.0000' || row.acc !== '1.0000') continue;
+      const wan = row.wan.replace(/\s+/g, '');
+      if (wan && wan !== '0.0000' && wan !== '-' && wan !== '--') continue;
       if (row.y7 || row.chg) continue;
-      if (EXCLUDE.test(row.name) || CASH_LIKE.test(row.name)) continue;
+      if (row.name && (EXCLUDE.test(row.name) || CASH_LIKE.test(row.name))) continue;
+      if (!row.name && /USD|JG$/i.test(row.code)) continue;
       const age = daysBetween(row.date, today);
       if (age < 0 || age > BOC_LISTING_RECENT_DAYS) continue;
       if (skipCodes.has(row.code)) continue;
@@ -385,19 +390,20 @@ async function fetchBocNavListing(config: FetchConfig, skipCodes: Set<string>): 
   const products: IpoNewProduct[] = [...byCode.values()].map((row) => {
     const manager = detectManager(row.name, row.code);
     const isSelf = manager === '中银理财';
-    const rawStrategy = detectStrategy(row.name);
+    const name = row.name || KNOWN_IPO_NAMES[row.code] || `${manager}代销新品`;
+    const rawStrategy = detectStrategy(name);
     const strategy: IpoStrategy = rawStrategy === '其他' ? '固收稳健' : rawStrategy;
-    const term = parseTermFromName(row.name);
+    const term = parseTermFromName(name);
     return {
       id: row.code,
-      name: row.name,
+      name,
       code: row.code,
       regCode: null,
       manager,
       channel: isSelf ? '中国银行（中银理财自营）' : '中国银行代销',
       saleType: isSelf ? '自营' : '代销',
       strategy,
-      openType: openTypeFromName(row.name),
+      openType: openTypeFromName(name),
       riskLevel: null,
       minBuy: '以中行 App 为准',
       subscribeStart: row.date,

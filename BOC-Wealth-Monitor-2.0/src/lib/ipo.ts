@@ -1,12 +1,13 @@
 import type {
   IpoComparable,
+  IpoLiveData,
   IpoNewProduct,
   IpoOpenType,
   IpoSnapshot,
   IpoStrategy,
 } from '../types';
 import { addDays, daysBetween, shortDate } from './format';
-import { IPO_COMPARABLE_LIBRARY, IPO_SNAPSHOT } from '../data/ipoSnapshot';
+import { IPO_COMPARABLE_LIBRARY, IPO_SNAPSHOT, openTypeFromName } from '../data/ipoSnapshot';
 
 export type IpoStatusKey = 'upcoming' | 'open' | 'listed' | 'closed' | 'established';
 
@@ -489,6 +490,67 @@ export function issuanceRhythm(snapshot: IpoSnapshot, today: string): string {
     : `已披露募集期：${startText} 起分批开放，最近成立日 ${estText}`;
 }
 
+/** 中行代销净值列表暂未披露名称、但已核实的新上架产品（代码 → 产品名称） */
+export const KNOWN_IPO_NAMES: Record<string, string> = {
+  '120110D': '招银理财招睿添金日开23号',
+};
+
+/**
+ * 把云端每日发现的新上架产品并入打新快照：
+ * 已在内置快照/官网刷新结果里的代码保持不变；新增代码按「待披露（已上架）」展示。
+ */
+export function mergeIpoLive(snapshot: IpoSnapshot, live: IpoLiveData | null): IpoSnapshot {
+  if (!live || live.items.length === 0) return snapshot;
+  const seen = new Set(snapshot.products.map((p) => p.code));
+  const added: IpoNewProduct[] = [];
+  for (const item of live.items) {
+    const code = String(item.code ?? '').trim();
+    if (!code || seen.has(code) || !/^\d{4}-\d{2}-\d{2}$/.test(item.listingDate)) continue;
+    seen.add(code);
+    const rawName = String(item.name ?? '').trim();
+    const manager = item.manager || detectManager(rawName, code);
+    const name = rawName || KNOWN_IPO_NAMES[code] || `${manager}代销新品`;
+    const isSelf = manager === '中银理财';
+    const rawStrategy = detectStrategy(name);
+    const term = parseTermFromName(name);
+    added.push({
+      id: code,
+      name,
+      code,
+      regCode: null,
+      manager,
+      channel: isSelf ? '中国银行（中银理财自营）' : '中国银行代销',
+      saleType: isSelf ? '自营' : '代销',
+      strategy: rawStrategy === '其他' ? '固收稳健' : rawStrategy,
+      openType: openTypeFromName(name),
+      riskLevel: null,
+      minBuy: '以中行 App 为准',
+      subscribeStart: item.listingDate,
+      subscribeEnd: item.listingDate,
+      establishDate: '',
+      maturityDate: null,
+      termText: term?.text ?? '以说明书为准',
+      termDays: term?.days ?? null,
+      benchmarkText: null,
+      sourceUrl: 'https://www.bankofchina.com/sourcedb/srfd6_2024/',
+      comparableCodes: [],
+      listingDate: item.listingDate,
+      earliestRedeemDate: null,
+      datesConfirmed: false,
+    });
+  }
+  if (added.length === 0) return snapshot;
+  const snapAt = Date.parse(snapshot.meta.capturedAt);
+  const liveAt = live.updatedAt ? Date.parse(live.updatedAt) : NaN;
+  const capturedAt =
+    Number.isFinite(liveAt) && (!Number.isFinite(snapAt) || liveAt > snapAt) ? live.updatedAt! : snapshot.meta.capturedAt;
+  return {
+    ...snapshot,
+    meta: { ...snapshot.meta, capturedAt },
+    products: [...snapshot.products, ...added],
+  };
+}
+
 /** 根据产品名称/代码识别管理人（理财子） */
 export function detectManager(name: string, code: string): string {
   if (name.includes('施罗德交银')) return '施罗德交银理财';
@@ -503,7 +565,7 @@ export function detectManager(name: string, code: string): string {
   if (/信银理财|安盈象|慧盈象|日盈象/.test(name) || /^(AF|BF|AM)/.test(code)) return '信银理财';
   if (/兴银理财|稳添利|稳利安盈/.test(name) || /^(9A|9K|3A)/.test(code)) return '兴银理财';
   if (/平安理财|启元|天天成长/.test(name) || /^(TC|QW|QTCG)/.test(code)) return '平安理财';
-  if (/招银理财|招睿/.test(name) || /^1\d{4}[A-Z]?$/.test(code) || /^89\d{2}[A-Z]$/.test(code)) return '招银理财';
+  if (/招银理财|招睿/.test(name) || /^1\d{4,5}[A-Z]{1,2}$/.test(code) || /^89\d{2}[A-Z]$/.test(code)) return '招银理财';
   if (/工银理财|添利宝/.test(name) || /^2\dG/.test(code)) return '工银理财';
   if (/建信理财/.test(name) || /^JX/.test(code)) return '建信理财';
   if (/民生理财/.test(name) || /^FBAF/.test(code)) return '民生理财';

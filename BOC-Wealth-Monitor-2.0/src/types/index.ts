@@ -183,6 +183,21 @@ export interface IpoSnapshot {
   comparables?: Record<string, IpoComparable>;
 }
 
+/** 云端每日从中国银行代销净值列表发现的新上架产品（public/data/ipo/live.json） */
+export interface IpoLiveItem {
+  code: string;
+  /** 官网暂未披露名称时为空字符串 */
+  name: string;
+  manager: string;
+  listingDate: string;
+  nav?: number | null;
+}
+
+export interface IpoLiveData {
+  updatedAt: string | null;
+  items: IpoLiveItem[];
+}
+
 export interface LocalDatabaseState {
   products: Product[];
   holdings: Holding[];

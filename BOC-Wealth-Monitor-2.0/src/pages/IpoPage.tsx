@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
@@ -15,8 +15,16 @@ import {
   Target,
   TrendingUp,
 } from 'lucide-react';
-import type { IpoComparable, IpoNewProduct, IpoSaleType, IpoSnapshotMeta, RiskLevel } from '../types';
+import type {
+  IpoComparable,
+  IpoLiveData,
+  IpoNewProduct,
+  IpoSaleType,
+  IpoSnapshotMeta,
+  RiskLevel,
+} from '../types';
 import { useStore } from '../services/store';
+import { fetchIpoLive } from '../services/navBackend';
 import { Sheet } from '../components/Sheet';
 import { IPO_COMPARABLE_LIBRARY, strategyLabel } from '../data/ipoSnapshot';
 import { shortDate, todayISO } from '../lib/format';
@@ -31,6 +39,7 @@ import {
   ipoAnnualizedMean,
   ipoShortDate,
   issuanceRhythm,
+  mergeIpoLive,
   openTypeText,
   pct,
   prettyIpoName,
@@ -114,7 +123,20 @@ function SaleBadge({ type, size = 'sm' }: { type: IpoSaleType; size?: 'sm' | 'md
 export function IpoPage() {
   const { db, syncIpoData } = useStore();
   const today = todayISO();
-  const snapshot = resolveIpoSnapshot(db.ipoSnapshot);
+  const baseSnapshot = resolveIpoSnapshot(db.ipoSnapshot);
+  const [live, setLive] = useState<IpoLiveData | null>(null);
+  useEffect(() => {
+    let alive = true;
+    fetchIpoLive()
+      .then((data) => {
+        if (alive && data.items.length > 0) setLive(data);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const snapshot = useMemo(() => mergeIpoLive(baseSnapshot, live), [baseSnapshot, live]);
   const [filter, setFilter] = useState<FilterKey>('all');
   const [sort, setSort] = useState<IpoSortKey>('default');
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -186,10 +208,10 @@ export function IpoPage() {
             </div>
             <span
               className={`rounded-full px-2 py-[3px] text-[10px] font-medium ${
-                snapshot.meta.isLive ? 'bg-[#EEF9F3] text-[#0FA968]' : 'bg-[#FFF3E8] text-brand'
+                snapshot.meta.isLive || live ? 'bg-[#EEF9F3] text-[#0FA968]' : 'bg-[#FFF3E8] text-brand'
               }`}
             >
-              {snapshot.meta.isLive ? '官网实时' : '官网快照'}
+              {snapshot.meta.isLive ? '官网实时' : live ? '云端每日更新' : '官网快照'}
             </span>
           </div>
 
@@ -241,6 +263,7 @@ export function IpoPage() {
           </div>
           <div className="relative mt-2 text-[10px] leading-[15px] text-[#A3AAB5]">
             来源：{snapshot.meta.sourceName} · 抓取于 {formatCapturedAt(snapshot.meta.capturedAt)}
+            {live ? '（已合并云端每日新上架发现）' : ''}
           </div>
         </div>
 
@@ -269,6 +292,14 @@ export function IpoPage() {
             <p>
               <span className="font-medium text-ink">未开卖的新品也计入统计：</span>
               「计划上市」指官网已披露募集期与成立日、但今天还没到开售日的新品（即将发售）；「待披露」指已在中行代销净值列表上架、募集期/成立日尚未公开的新品（新上架）。两类都计入「只可认购」与打新角标，在统计栏单独列数。
+            </p>
+            <p>
+              <span className="font-medium text-ink">云端每日自动发现新上架：</span>
+              云端每天 12:30 / 23:30 抓取中行代销净值列表时，会同步筛出「单位净值与累计净值均为 1.0000、万份收益与增长率为空」的新上架产品（包括产品名称列暂为空的新品，如招睿添金日开23号 120110D），打开本页会自动合并显示；个别官网暂未披露名称的记录会标为「某某理财代销新品」，以中行 App 为准。
+            </p>
+            <p>
+              <span className="font-medium text-ink">为什么不收「明天可申购」的老产品：</span>
+              持有期 / 每日开放型产品（如稳富中短久期14天持有期2号）成立后每个交易日都能申购，中行 App 上的「申购日」只是下一个可申购日（周末顺延到周一），并不是新品开售；这类产品请直接在持仓或中行 App 查看，本页只统计新发、新上架产品。
             </p>
             <p>
               <span className="font-medium text-ink">过往同类年化来自各家官网：</span>

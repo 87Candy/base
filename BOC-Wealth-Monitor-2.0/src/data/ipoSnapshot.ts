@@ -982,6 +982,7 @@ function agencyListingNew(raw: AgencyListingRaw): IpoNewProduct {
 }
 
 const AGENCY_LISTING: AgencyListingRaw[] = [
+  { name: '招银理财招睿添金日开23号', code: '120110D', manager: '招银理财', listingDate: '2026-12-25' },
   { name: '阳光金安心计划260期（封闭式）D', code: 'EW10638D', manager: '光大理财', listingDate: '2026-12-24' },
   { name: '（与时同行财富季）阳光金安心计划259期（封闭式）D', code: 'EW10637D', manager: '光大理财', listingDate: '2026-12-23' },
   { name: '季季鑫封闭式933号A', code: '2301984594', manager: '浦银理财', listingDate: '2026-12-21' },
@@ -1014,7 +1015,7 @@ export const IPO_SNAPSHOT: IpoSnapshot = {
     sourceName: '多源公开披露（中银理财官网 · 中国银行代销净值 · 交银理财官网 / 浦银理财官网可比样本）',
     sourceUrl: `${OFFICIAL}/html/2/151/184/index.html`,
     regulatorUrl: CHINAWEALTH_URL,
-    capturedAt: '2026-12-25T21:20:00+08:00',
+    capturedAt: '2026-12-28T23:15:00+08:00',
     isLive: false,
     note: '官网无面向个人开发者的开放 API，浏览器直接跨域抓取会被拦截；本页默认展示已核实的公开信息快照。',
     sources: [

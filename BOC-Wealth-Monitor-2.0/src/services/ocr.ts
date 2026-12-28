@@ -17,7 +17,7 @@ function assetUrl(path: string): string {
 }
 
 /** 与 public/sw.js 的 CACHE_NAME 保持一致：预下载的资源写入该缓存，worker 后续请求可直接命中 */
-const OCR_SW_CACHE = 'net-value-watch-v14';
+const OCR_SW_CACHE = 'net-value-watch-v15';
 /**
  * 同一份 OCR 资源也随云站点发布（国内访问快）；GitHub Pages 直连较慢时优先从云端下载，
  * 下载完成后仍按同源地址写入缓存，tesseract worker 照常从本应用路径读取。
