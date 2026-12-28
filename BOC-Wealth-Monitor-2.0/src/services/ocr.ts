@@ -16,28 +16,80 @@ function assetUrl(path: string): string {
   return new URL(path, document.baseURI).href;
 }
 
-/** 单个模型文件下载超时（毫秒） */
-const MODEL_FETCH_TIMEOUT_MS = 40_000;
+/** 与 public/sw.js 的 CACHE_NAME 保持一致：预下载的资源写入该缓存，worker 后续请求可直接命中 */
+const OCR_SW_CACHE = 'net-value-watch-v14';
+/**
+ * 同一份 OCR 资源也随云站点发布（国内访问快）；GitHub Pages 直连较慢时优先从云端下载，
+ * 下载完成后仍按同源地址写入缓存，tesseract worker 照常从本应用路径读取。
+ */
+const CLOUD_ORIGIN = 'https://net-value-watch.app.workbuddy.host';
+const CLOUD_SHARECODE = '2UOOY6DF6A';
+const IS_CLOUD_HOST =
+  typeof location !== 'undefined' && location.hostname === 'net-value-watch.app.workbuddy.host';
+
+/** 建立连接 / 等待响应头的超时（毫秒） */
+const CONNECT_TIMEOUT_MS = 25_000;
+/** 下载过程中连续无新数据的超时（毫秒）；只要还在持续收到数据就不算超时 */
+const IDLE_TIMEOUT_MS = 30_000;
+/** 单个文件下载总时长上限（毫秒） */
+const TOTAL_TIMEOUT_MS = 10 * 60_000;
 /** createWorker 期间无任何进度事件的最长等待时间（毫秒） */
 const WORKER_STALL_TIMEOUT_MS = 40_000;
 
-/** 预加载到本机缓存的中英文识别模型（路径与 tesseract.js 内部请求保持一致） */
-const OCR_MODEL_FILES: { lang: 'chi_sim' | 'eng'; label: string }[] = [
-  { lang: 'chi_sim', label: '下载中文识别模型' },
-  { lang: 'eng', label: '下载英文识别模型' },
-];
+interface OcrAsset {
+  path: string;
+  label: string;
+  /** 有效文件的最小字节数，用来排除 HTML 错误页 */
+  minBytes: number;
+  contentType: string;
+  /** 进度占比权重（按文件体积估算） */
+  weight: number;
+}
 
-/** tesseract.js worker 状态 → 界面进度（100 分制区间） */
+/** 与 wasm-feature-detect 的 simd() 使用完全相同的检测字节，确保与 worker 选中的核心文件一致 */
+function supportsWasmSimd(): boolean {
+  try {
+    return WebAssembly.validate(
+      new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** 预加载到本机缓存的全部 OCR 资源（顺序：worker → 引擎核心 → 中英文模型） */
+function ocrAssets(): OcrAsset[] {
+  const core = supportsWasmSimd()
+    ? 'tesseract/tesseract-core-simd-lstm.wasm.js'
+    : 'tesseract/tesseract-core-lstm.wasm.js';
+  return [
+    { path: 'tesseract/worker.min.js', label: '加载 OCR 脚本', minBytes: 50 * 1024, contentType: 'text/javascript', weight: 2 },
+    { path: core, label: '下载 OCR 引擎', minBytes: 1024 * 1024, contentType: 'text/javascript', weight: 44 },
+    { path: 'tessdata/chi_sim.traineddata.gz', label: '下载中文识别模型', minBytes: 500 * 1024, contentType: 'application/gzip', weight: 20 },
+    { path: 'tessdata/eng.traineddata.gz', label: '下载英文识别模型', minBytes: 500 * 1024, contentType: 'application/gzip', weight: 34 },
+  ];
+}
+
+/** tesseract.js worker 状态 → 界面进度（预加载完成后的 82%–100% 区间） */
 const STATUS_LABELS: Record<string, [string, number, number]> = {
-  'loading tesseract core': ['加载 OCR 引擎', 16, 26],
-  'initializing tesseract': ['初始化 OCR 引擎', 26, 30],
-  'loading language traineddata': ['载入中英文识别模型', 30, 46],
-  'initializing api': ['准备识别', 46, 52],
-  'recognizing text': ['正在识别截图文字', 52, 100],
+  'loading tesseract core': ['加载 OCR 引擎', 82, 86],
+  'initializing tesseract': ['初始化 OCR 引擎', 86, 88],
+  'loading language traineddata': ['载入中英文识别模型', 88, 92],
+  'initializing api': ['准备识别', 92, 95],
+  'recognizing text': ['正在识别截图文字', 95, 100],
 };
 
 /** 界面需要原样展示的识别失败原因 */
 class OcrStageError extends Error {}
+
+/** 服务器返回非 2xx 状态 */
+class OcrHttpError extends Error {
+  status: number;
+  constructor(status: number) {
+    super(`HTTP ${status}`);
+    this.status = status;
+  }
+}
 
 /** 将图片解码到 Canvas：过小放大、过大缩小，统一白底，提升截图识别率 */
 async function loadImageToCanvas(file: Blob): Promise<HTMLCanvasElement> {
@@ -75,82 +127,184 @@ async function loadImageToCanvas(file: Blob): Promise<HTMLCanvasElement> {
   }
 }
 
-/**
- * 在页面上下文里下载一个模型文件：带超时、流式进度、gzip 魔数校验与一次重试。
- * 下载成功的响应会被 Service Worker 缓存，随后 tesseract worker 内部请求同一 URL 时可直接命中。
- */
-async function downloadModel(url: string, onChunk: (ratio: number) => void): Promise<number> {
-  let lastReason = '';
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), MODEL_FETCH_TIMEOUT_MS);
-    try {
-      const res = await fetch(url, { credentials: 'same-origin', signal: controller.signal });
-      if (!res.ok) {
-        lastReason = `服务器返回 ${res.status}${
-          res.status === 403 ? '，链接可能已失效，请重新打开带分享码的链接' : ''
-        }`;
-        continue;
-      }
-      const total = Number(res.headers.get('content-length')) || 0;
-      let bytes: Uint8Array;
-      if (res.body && total > 0) {
-        const reader = res.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let received = 0;
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            chunks.push(value);
-            received += value.length;
-            onChunk(Math.min(1, received / total));
-          }
-        }
-        bytes = new Uint8Array(received);
-        let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.length;
-        }
-      } else {
-        bytes = new Uint8Array(await res.arrayBuffer());
-      }
-      // 校验返回的是模型数据而不是 403/404 页面：
-      // 有的静态服务器会直接返回 gzip 原始字节，有的会带 Content-Encoding: gzip 由浏览器自动解压，
-      // 两种情况都是合法模型，只需排除 HTML 错误页和过小的内容。
-      const head = String.fromCharCode(...bytes.slice(0, 16)).toLowerCase();
-      const looksLikeHtml = head.includes('<!doc') || head.includes('<html') || head.includes('<?xml');
-      if (looksLikeHtml || bytes.length < 200 * 1024) {
-        lastReason = '返回内容不是有效的模型文件';
-        continue;
-      }
-      onChunk(1);
-      return bytes.length;
-    } catch (err) {
-      lastReason = err instanceof Error && err.name === 'AbortError' ? '下载超时' : '网络异常';
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  throw new OcrStageError(
-    `识别模型下载失败（${lastReason || '未知原因'}）。请检查网络后点「重新识别」`,
-  );
+interface DownloadedAsset {
+  bytes: Uint8Array;
+  contentType: string;
 }
 
-/** 预加载全部中英文识别模型：失败/超时时给出明确错误，避免界面无限停在加载中 */
-async function preloadOcrModels(emit: (label: string, percent: number) => void): Promise<void> {
+/**
+ * 带进度和「空闲超时」的下载：只要还在持续收到数据就允许慢慢下完（慢网也能成功），
+ * 只有连接超时或长时间收不到新数据才中断，避免把慢速下载误判为失败。
+ */
+async function fetchAsset(
+  url: string,
+  opts: {
+    credentials: RequestCredentials;
+    minBytes: number;
+    contentType: string;
+    onChunk?: (ratio: number) => void;
+  },
+): Promise<DownloadedAsset> {
+  const controller = new AbortController();
+  let stage: 'connect' | 'body' = 'connect';
+  let abortReason = '';
+  let idleTimer = setTimeout(() => {
+    abortReason = '连接超时';
+    controller.abort();
+  }, CONNECT_TIMEOUT_MS);
+  const totalTimer = setTimeout(() => {
+    abortReason = '下载超时';
+    controller.abort();
+  }, TOTAL_TIMEOUT_MS);
+  const armIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      abortReason = '下载超时';
+      controller.abort();
+    }, IDLE_TIMEOUT_MS);
+  };
+  try {
+    const res = await fetch(url, {
+      credentials: opts.credentials,
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new OcrHttpError(res.status);
+    stage = 'body';
+    armIdle();
+    const total = Number(res.headers.get('content-length')) || 0;
+    let bytes: Uint8Array;
+    if (res.body && total > 0) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          armIdle();
+          chunks.push(value);
+          received += value.length;
+          opts.onChunk?.(Math.min(1, received / total));
+        }
+      }
+      bytes = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+    } else {
+      bytes = new Uint8Array(await res.arrayBuffer());
+    }
+    // 校验返回的是真实资源而不是 403/404 的 HTML 页面或空内容
+    const head = String.fromCharCode(...bytes.slice(0, 64)).toLowerCase();
+    const looksLikeHtml = head.includes('<!doc') || head.includes('<html') || head.includes('<?xml');
+    if (looksLikeHtml || bytes.length < opts.minBytes) {
+      throw new Error('返回内容不是有效的识别资源');
+    }
+    opts.onChunk?.(1);
+    return { bytes, contentType: opts.contentType };
+  } catch (err) {
+    if (err instanceof OcrHttpError) throw err;
+    if (abortReason) throw new Error(abortReason);
+    // fetch 被中断时抛出的是 AbortError，这里优先用我们自己记录的原因
+    if (err instanceof Error && err.name === 'AbortError') throw new Error(stage === 'connect' ? '连接超时' : '下载超时');
+    throw new Error('网络异常');
+  } finally {
+    clearTimeout(idleTimer);
+    clearTimeout(totalTimer);
+  }
+}
+
+/** 把下载好的资源按同源地址写入缓存，tesseract worker 之后请求同一路径时可直接命中 */
+async function cacheAsset(localUrl: string, asset: DownloadedAsset): Promise<boolean> {
+  if (typeof caches === 'undefined') return false;
+  try {
+    const cache = await caches.open(OCR_SW_CACHE);
+    const body = new Blob([asset.bytes as unknown as BlobPart], { type: asset.contentType });
+    await cache.put(
+      localUrl,
+      new Response(body, {
+        headers: { 'Content-Type': asset.contentType, 'Content-Length': String(asset.bytes.length) },
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function describeAssetError(err: unknown): string {
+  if (err instanceof OcrHttpError) {
+    return `服务器返回 ${err.status}${
+      err.status === 403 ? '，链接可能已失效，请重新打开带分享码的链接' : ''
+    }`;
+  }
+  return err instanceof Error && err.message ? err.message : '未知原因';
+}
+
+/**
+ * 预下载单个 OCR 资源：非云站点优先从云站点（国内更快）取，失败再回退到本站地址；
+ * 每个来源最多尝试 2 次，全部失败才报错。
+ */
+async function preloadAsset(asset: OcrAsset, onChunk: (ratio: number) => void): Promise<void> {
+  const localUrl = assetUrl(asset.path);
+  const sources: { url: string; credentials: RequestCredentials }[] = [];
+  if (!IS_CLOUD_HOST) {
+    sources.push({
+      url: `${CLOUD_ORIGIN}/${asset.path}?sharecode=${CLOUD_SHARECODE}`,
+      credentials: 'omit',
+    });
+  }
+  sources.push({ url: localUrl, credentials: 'same-origin' });
+
+  let lastReason = '';
+  let downloaded: DownloadedAsset | null = null;
+  for (const src of sources) {
+    for (let attempt = 1; attempt <= 2 && !downloaded; attempt += 1) {
+      try {
+        downloaded = await fetchAsset(src.url, {
+          credentials: src.credentials,
+          minBytes: asset.minBytes,
+          contentType: asset.contentType,
+          onChunk: (ratio) => onChunk(ratio),
+        });
+      } catch (err) {
+        lastReason = describeAssetError(err);
+        // 4xx 说明这个来源本身不可用（如 403/404），直接换下一个来源
+        if (err instanceof OcrHttpError && err.status >= 400 && err.status < 500) break;
+      }
+    }
+    if (downloaded) break;
+  }
+  if (!downloaded) {
+    throw new OcrStageError(
+      `识别模型下载失败（${lastReason || '未知原因'}）。请检查网络后点「重新识别」`,
+    );
+  }
+  const cached = await cacheAsset(localUrl, downloaded);
+  if (!cached && !IS_CLOUD_HOST) {
+    throw new OcrStageError(
+      '识别资源无法写入本机缓存（可能是浏览器无痕模式或存储空间不足）。请退出无痕模式或清理存储空间后点「重新识别」',
+    );
+  }
+}
+
+/** 预加载全部 OCR 资源：失败/超时时给出明确错误，避免界面无限停在加载中 */
+async function preloadOcrAssets(emit: (label: string, percent: number) => void): Promise<void> {
   const start = 2;
-  const end = 16;
-  const total = OCR_MODEL_FILES.length;
-  for (let i = 0; i < total; i += 1) {
-    const file = OCR_MODEL_FILES[i];
-    const from = start + Math.round(((end - start) * i) / total);
-    const to = start + Math.round(((end - start) * (i + 1)) / total);
-    const url = assetUrl(`tessdata/${file.lang}.traineddata.gz`);
-    emit(file.label, from);
-    await downloadModel(url, (ratio) => {
-      emit(file.label, Math.round(from + (to - from) * ratio));
+  const end = 82;
+  const assets = ocrAssets();
+  const totalWeight = assets.reduce((sum, a) => sum + a.weight, 0);
+  let passed = 0;
+  for (const asset of assets) {
+    const from = start + Math.round(((end - start) * passed) / totalWeight);
+    passed += asset.weight;
+    const to = start + Math.round(((end - start) * passed) / totalWeight);
+    emit(asset.label, from);
+    await preloadAsset(asset, (ratio) => {
+      emit(asset.label, Math.round(from + (to - from) * ratio));
     });
   }
 }
@@ -231,7 +385,7 @@ export async function recognizeHoldingScreenshot(
 
   let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
   try {
-    await preloadOcrModels(emit);
+    await preloadOcrAssets(emit);
 
     worker = await createWorkerWithWatchdog((m) => {
       const meta = m.status ? STATUS_LABELS[m.status] : undefined;
